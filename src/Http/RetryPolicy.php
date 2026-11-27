@@ -1,0 +1,104 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Esimba\Sdk\Http;
+
+use Esimba\Sdk\ErrorCode;
+use Esimba\Sdk\Exception\TransportException;
+
+/**
+ * Decides whether a failed request is sent again and how long to wait first.
+ *
+ * Only requests that are safe to repeat are retried: reads, and writes that carry an
+ * Idempotency-Key (the server then answers a repeat with the result of the first one).
+ * A write without a key is never repeated: it could be performed twice.
+ *
+ * @internal
+ */
+final class RetryPolicy
+{
+    private const array RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+
+    /**
+     * @param int                   $maxRetries repeats after the first attempt
+     * @param float                 $baseDelay  seconds before the first repeat; doubles each time
+     * @param float                 $maxDelay   the longest one wait may be; when the server asks for more in
+     *                                          Retry-After, the request is not repeated and the caller gets the
+     *                                          error with retryAfter() to decide for itself
+     * @param (\Closure(): float)|null $random  returns 0..1, the share of extra random wait; replaced in tests
+     */
+    public function __construct(
+        private readonly int $maxRetries = 3,
+        private readonly float $baseDelay = 1.0,
+        private readonly float $maxDelay = 15.0,
+        private readonly ?\Closure $random = null,
+    ) {
+    }
+
+    /**
+     * @param int         $attempt      number of the attempt that has just failed, starting at 1
+     * @param bool        $safeToRepeat a read, or a write with an Idempotency-Key
+     * @param string|null $errorCode    the refusal code, when the server answered with one
+     */
+    public function shouldRetry(int $attempt, bool $safeToRepeat, ?Response $response, ?TransportException $exception, ?string $errorCode = null): bool
+    {
+        if (! $safeToRepeat || $attempt > $this->maxRetries) {
+            return false;
+        }
+        if ($exception !== null) {
+            return $exception->isRetryable();
+        }
+        if ($response === null) {
+            return false;
+        }
+
+        // Sleeping for a minute inside the caller's own web request helps nobody.
+        $asked = self::retryAfter($response);
+        if ($asked !== null && $asked > $this->maxDelay) {
+            return false;
+        }
+
+        // The first request with this key is still running: its result will be there on a repeat.
+        if ($errorCode === ErrorCode::IDEMPOTENCY_CONFLICT) {
+            return true;
+        }
+
+        return in_array($response->status, self::RETRYABLE_STATUSES, true);
+    }
+
+    /**
+     * Seconds to wait before the next attempt: what the server asked for in Retry-After,
+     * otherwise 1, 2, 4… seconds plus up to a quarter on top so that clients do not repeat in step.
+     *
+     * @param int $attempt number of the attempt that has just failed, starting at 1
+     */
+    public function delay(int $attempt, ?Response $response): float
+    {
+        $asked = $response !== null ? self::retryAfter($response) : null;
+        if ($asked !== null) {
+            return min(max($asked, $this->baseDelay), $this->maxDelay);
+        }
+
+        $delay = $this->baseDelay * (2 ** max(0, $attempt - 1));
+        $share = $this->random !== null ? ($this->random)() : mt_rand() / mt_getrandmax();
+
+        return min($delay + $delay * 0.25 * max(0.0, min(1.0, $share)), $this->maxDelay);
+    }
+
+    /** The Retry-After header in seconds; null when absent or unreadable. */
+    public static function retryAfter(Response $response): ?float
+    {
+        $value = $response->header('Retry-After');
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (is_numeric($value)) {
+            return max(0.0, (float) $value);
+        }
+
+        $time = strtotime($value);
+
+        return $time === false ? null : (float) max(0, $time - time());
+    }
+}

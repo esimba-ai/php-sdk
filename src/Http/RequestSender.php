@@ -1,0 +1,220 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Esimba\Sdk\Http;
+
+use Esimba\Sdk\Config;
+use Esimba\Sdk\Exception\ApiException;
+use Esimba\Sdk\Exception\InvalidArgumentException;
+use Esimba\Sdk\Exception\EsimbaException;
+use Esimba\Sdk\Exception\TransportException;
+use Esimba\Sdk\Esimba;
+use Esimba\Sdk\RequestOptions;
+use Esimba\Sdk\Response\ApiResponse;
+use Psr\Log\LoggerInterface;
+
+/**
+ * The one place every API call goes through: headers, the Idempotency-Key, retries,
+ * telling a refusal from a success. Services only name the route and the parameters.
+ *
+ * @internal
+ */
+final class RequestSender
+{
+    public function __construct(
+        private readonly Config $config,
+        private readonly Transport $transport,
+        private readonly RetryPolicy $retryPolicy,
+        private readonly Sleeper $sleeper,
+        private readonly ErrorParser $errorParser = new ErrorParser(),
+        private readonly ?LoggerInterface $logger = null,
+    ) {
+    }
+
+    /**
+     * @param array<string, mixed> $query
+     *
+     * @throws EsimbaException
+     */
+    public function get(string $path, array $query = [], ?RequestOptions $options = null): ApiResponse
+    {
+        return $this->send('GET', $path, $query, null, $options, false);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @param bool                 $acceptsIdempotencyKey the route accepts an Idempotency-Key (orders, refills)
+     *
+     * @throws EsimbaException
+     */
+    public function post(string $path, array $body = [], ?RequestOptions $options = null, bool $acceptsIdempotencyKey = false): ApiResponse
+    {
+        return $this->send('POST', $path, [], $body, $options, $acceptsIdempotencyKey);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     *
+     * @throws EsimbaException
+     */
+    public function put(string $path, array $body = [], ?RequestOptions $options = null): ApiResponse
+    {
+        return $this->send('PUT', $path, [], $body, $options, false);
+    }
+
+    /**
+     * @param array<string, mixed>      $query
+     * @param array<string, mixed>|null $body
+     */
+    private function send(string $method, string $path, array $query, ?array $body, ?RequestOptions $options, bool $acceptsIdempotencyKey): ApiResponse
+    {
+        $options ??= new RequestOptions();
+        $idempotencyKey = $this->idempotencyKeyFor($options, $acceptsIdempotencyKey);
+
+        // Built once: a repeat must carry the same Idempotency-Key and the same body.
+        $request = $this->build($method, $path, $query, $body, $options, $idempotencyKey);
+        $timeout = $options->timeout ?? $this->config->timeout;
+        $safeToRepeat = $method === 'GET' || $idempotencyKey !== null;
+
+        for ($attempt = 1; ; $attempt++) {
+            $started = microtime(true);
+            $response = null;
+            $failure = null;
+            $refusal = null;
+            $decoded = null;
+
+            try {
+                $response = $this->transport->send($request, $timeout);
+                // Numbers too big for an integer (an ICCID has 19-20 digits) stay exact as strings.
+                $decoded = $response->body === '' ? [] : json_decode($response->body, true, 512, JSON_BIGINT_AS_STRING);
+                $refusal = $this->errorParser->toException($response, $decoded);
+            } catch (TransportException $e) {
+                $failure = $e;
+            }
+
+            if ($response !== null && $refusal === null && ! is_array($decoded)) {
+                $refusal = new ApiException(
+                    'The API answered with something that is not a JSON object or list (HTTP ' . $response->status . ')',
+                    null,
+                    $response->status,
+                    $response->header('X-Request-Id'),
+                    [],
+                    $response->body,
+                );
+            }
+
+            $this->log($method, $path, $attempt, $started, $response, $failure, $refusal);
+
+            if ($response !== null && $refusal === null && is_array($decoded)) {
+                return new ApiResponse($decoded, $response->status, $response->headers);
+            }
+
+            if (! $this->retryPolicy->shouldRetry($attempt, $safeToRepeat, $response, $failure, $refusal?->errorCode())) {
+                throw $failure ?? $refusal ?? new TransportException('The request failed for an unknown reason');
+            }
+
+            $this->sleeper->sleep($this->retryPolicy->delay($attempt, $response));
+        }
+    }
+
+    /**
+     * The key a request is sent with: the caller's own, a generated one, or none.
+     * A key given to a call whose route ignores it is refused rather than silently dropped:
+     * the caller would believe the call is protected from running twice.
+     */
+    private function idempotencyKeyFor(RequestOptions $options, bool $acceptsIdempotencyKey): ?string
+    {
+        if (! $acceptsIdempotencyKey) {
+            if ($options->idempotencyKey !== null) {
+                throw new InvalidArgumentException('This call does not accept an idempotencyKey');
+            }
+
+            return null;
+        }
+
+        return $options->idempotencyKey ?? ($this->config->autoIdempotency ? self::uuid4() : null);
+    }
+
+    /**
+     * @param array<string, mixed>      $query
+     * @param array<string, mixed>|null $body
+     */
+    private function build(string $method, string $path, array $query, ?array $body, RequestOptions $options, ?string $idempotencyKey): Request
+    {
+        $url = $this->config->baseUrl . '/' . ltrim($path, '/');
+        if ($query !== []) {
+            $url .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        }
+
+        $userAgent = 'esimba-php-sdk/' . Esimba::VERSION . ' php/' . PHP_VERSION;
+        if ($this->config->userAgent !== null && $this->config->userAgent !== '') {
+            $userAgent = $this->config->userAgent . ' ' . $userAgent;
+        }
+
+        $headers = [
+            'Accept'      => 'application/json',
+            'apiKey'      => $this->config->apiKey,
+            'accessToken' => $this->config->accessToken,
+            'User-Agent'  => $userAgent,
+        ];
+
+        $encoded = null;
+        if ($body !== null) {
+            try {
+                $encoded = json_encode($body === [] ? new \stdClass() : $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            } catch (\JsonException $e) {
+                throw new InvalidArgumentException('The request body cannot be encoded as JSON: ' . $e->getMessage(), 0, $e);
+            }
+            $headers['Content-Type'] = 'application/json';
+        }
+
+        if ($idempotencyKey !== null) {
+            $headers['Idempotency-Key'] = $idempotencyKey;
+        }
+        if ($options->clientRequestId !== null) {
+            $headers['X-Request-Id'] = $options->clientRequestId;
+        }
+
+        return new Request($method, $url, $headers, $encoded);
+    }
+
+    private function log(string $method, string $path, int $attempt, float $started, ?Response $response, ?TransportException $failure, ?ApiException $refusal): void
+    {
+        if ($this->logger === null) {
+            return;
+        }
+
+        // Keys and bodies are never logged.
+        $context = [
+            'method'      => $method,
+            'path'        => $path,
+            'attempt'     => $attempt,
+            'duration_ms' => (int) round((microtime(true) - $started) * 1000),
+            'status'      => $response?->status,
+            'request_id'  => $refusal?->requestId() ?? $response?->header('X-Request-Id'),
+            'error_code'  => $refusal?->errorCode(),
+        ];
+
+        try {
+            if ($failure !== null) {
+                $this->logger->warning('API request got no answer: ' . $failure->getMessage(), $context);
+            } elseif ($refusal !== null) {
+                $this->logger->warning('API request refused: ' . $refusal->getMessage(), $context);
+            } else {
+                $this->logger->debug('API request', $context);
+            }
+        } catch (\Throwable) {
+            // A logger that fails must not turn a request the server has already performed into an error.
+        }
+    }
+
+    private static function uuid4(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0F) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3F) | 0x80);
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+    }
+}
