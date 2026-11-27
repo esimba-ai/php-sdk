@@ -9,6 +9,13 @@ $path = parse_url(is_string($uri) ? $uri : '/', PHP_URL_PATH);
 if ($path === '/slow') {
     sleep(3);
 }
+if ($path === '/gzip') {
+    header('Content-Type: application/json');
+    header('Content-Encoding: gzip');
+    echo gzencode((string) json_encode(['packed' => str_repeat('a', 5000), 'asked' => $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '']));
+
+    return;
+}
 if ($path === '/redirect') {
     header('Location: /echo', true, 302);
 

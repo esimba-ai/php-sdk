@@ -22,7 +22,8 @@ final readonly class Response
     ) {
         $normalized = [];
         foreach ($headers as $name => $value) {
-            $normalized[strtolower($name)] = $value;
+            // PHP turns a numeric name ("123") into an integer key.
+            $normalized[strtolower((string) $name)] = $value;
         }
         $this->headers = $normalized;
     }

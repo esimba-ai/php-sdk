@@ -28,7 +28,7 @@ final readonly class Request
     {
         $headers = $this->headers;
         foreach (array_keys($headers) as $name) {
-            if (in_array(strtolower($name), ['apikey', 'accesstoken'], true)) {
+            if (in_array(strtolower((string) $name), ['apikey', 'accesstoken'], true)) {
                 $headers[$name] = '***';
             }
         }
@@ -40,7 +40,8 @@ final readonly class Request
     public function header(string $name): ?string
     {
         foreach ($this->headers as $key => $value) {
-            if (strcasecmp($key, $name) === 0) {
+            // PHP turns a numeric name ("123") into an integer key.
+            if (strcasecmp((string) $key, $name) === 0) {
                 return $value;
             }
         }

@@ -21,6 +21,7 @@ final class ApiResponse implements \ArrayAccess, \JsonSerializable
         private readonly array $data,
         private readonly int $httpStatus = 200,
         private readonly array $headers = [],
+        private readonly bool $fromCache = false,
     ) {
     }
 
@@ -30,6 +31,16 @@ final class ApiResponse implements \ArrayAccess, \JsonSerializable
     public function toArray(): array
     {
         return $this->data;
+    }
+
+    /**
+     * True when the answer was taken from the cache given to Esimba instead of the server. Its
+     * requestId() is then the id of the earlier request that filled the cache, and it has no
+     * other headers.
+     */
+    public function isFromCache(): bool
+    {
+        return $this->fromCache;
     }
 
     /** The server's id of this request: quote it to support. */

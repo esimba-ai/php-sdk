@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk;
 
+use Esimba\Sdk\Http\CatalogueCache;
 use Esimba\Sdk\Http\CurlTransport;
 use Esimba\Sdk\Http\ErrorParser;
 use Esimba\Sdk\Http\RequestSender;
@@ -11,8 +12,10 @@ use Esimba\Sdk\Http\RetryPolicy;
 use Esimba\Sdk\Http\Transport;
 use Esimba\Sdk\Http\UsleepSleeper;
 use Esimba\Sdk\Services\AccountService;
+use Esimba\Sdk\Services\BundlesService;
 use Esimba\Sdk\Testing\FakeTransport;
 use Psr\Log\LoggerInterface;
+use Psr\SimpleCache\CacheInterface;
 
 /**
  * Entry point of the SDK: one object per partner account.
@@ -26,14 +29,21 @@ final class Esimba
 
     private readonly RequestSender $sender;
 
+    private readonly CatalogueCache $catalogueCache;
+
     private ?AccountService $account = null;
+
+    private ?BundlesService $bundles = null;
 
     /**
      * @param Transport|null       $transport how requests are sent; curl by default, Psr18Transport for your own HTTP client
      * @param LoggerInterface|null $logger    gets one record per request: route, status, request id, time; never keys or bodies
+     * @param CacheInterface|null  $cache     where catalogue answers (bundles, countries and the like) are kept for
+     *                                        Config::$cacheTtl seconds; without it nothing is cached
      */
-    public function __construct(Config $config, ?Transport $transport = null, ?LoggerInterface $logger = null)
+    public function __construct(Config $config, ?Transport $transport = null, ?LoggerInterface $logger = null, ?CacheInterface $cache = null)
     {
+        $this->catalogueCache = new CatalogueCache($cache, $config);
         $this->sender = new RequestSender(
             $config,
             $transport ?? new CurlTransport(),
@@ -58,5 +68,10 @@ final class Esimba
     public function account(): AccountService
     {
         return $this->account ??= new AccountService($this->sender);
+    }
+
+    public function bundles(): BundlesService
+    {
+        return $this->bundles ??= new BundlesService($this->sender, $this->catalogueCache);
     }
 }

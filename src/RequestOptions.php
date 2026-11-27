@@ -19,6 +19,8 @@ final readonly class RequestOptions
      *                                     it to its log next to its own request id
      * @param float|null  $timeout         seconds for this call instead of the configured timeout; not applied by
      *                                     Psr18Transport, whose client has its own timeout
+     * @param bool        $fresh           for catalogue calls: read from the server even when the answer is in the
+     *                                     cache, and put the new answer there; other calls are never cached
      *
      * @throws InvalidArgumentException
      */
@@ -26,6 +28,7 @@ final readonly class RequestOptions
         public ?string $idempotencyKey = null,
         public ?string $clientRequestId = null,
         public ?float $timeout = null,
+        public bool $fresh = false,
     ) {
         if ($idempotencyKey !== null && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i', $idempotencyKey) !== 1) {
             throw new InvalidArgumentException('idempotencyKey must be a UUID');

@@ -130,4 +130,47 @@ final class CurlTransportTest extends TestCase
             self::assertTrue($e->isRetryable());
         }
     }
+
+    public function testOneTransportSendsRequestAfterRequestWithoutMixingThem(): void
+    {
+        $transport = new CurlTransport();
+
+        $first = self::decode($transport->send(new Request('POST', self::$base . '/echo?n=1', ['X-Mark' => 'one', 'Content-Type' => 'application/json'], '{"n":1}'), 5.0)->body);
+        $second = self::decode($transport->send(new Request('GET', self::$base . '/echo?n=2'), 5.0)->body);
+
+        self::assertSame('{"n":1}', $first['body']);
+        self::assertSame('GET', $second['method']);
+        self::assertSame('/echo?n=2', $second['uri']);
+        // Nothing of the first request is left in the second: no body, no header.
+        self::assertSame('', $second['body']);
+        self::assertIsArray($second['headers']);
+        self::assertArrayNotHasKey('x-mark', $second['headers']);
+        self::assertArrayNotHasKey('content-type', $second['headers']);
+    }
+
+    public function testALargeBodyIsSentWithoutAskingTheServerFirst(): void
+    {
+        $body = (string) json_encode(['notes' => str_repeat('n', 4000)]);
+
+        $seen = self::decode((new CurlTransport())->send(new Request('POST', self::$base . '/echo', ['Content-Type' => 'application/json'], $body), 5.0)->body);
+
+        self::assertSame($body, $seen['body']);
+        self::assertIsArray($seen['headers']);
+        self::assertArrayNotHasKey('expect', $seen['headers']);
+    }
+
+    public function testACompressedAnswerIsUnpacked(): void
+    {
+        $info = curl_version();
+        if (! is_array($info) || ! is_string($info['libz_version'] ?? null) || $info['libz_version'] === '') {
+            self::markTestSkipped('This curl build cannot unpack gzip');
+        }
+
+        $response = (new CurlTransport())->send(new Request('GET', self::$base . '/gzip'), 5.0);
+
+        $seen = self::decode($response->body);
+        self::assertSame(str_repeat('a', 5000), $seen['packed']);
+        self::assertIsString($seen['asked']);
+        self::assertStringContainsString('gzip', $seen['asked']);
+    }
 }
