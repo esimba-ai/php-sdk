@@ -121,6 +121,10 @@ final class CurlTransportTest extends TestCase
             self::assertLessThan(2.5, microtime(true) - $started);
             self::assertStringNotContainsString('secret', $e->getMessage());
         }
+
+        // The built-in server answers one request at a time and is still asleep on the slow one.
+        // Wait for it here, so that the next test does not spend its own time limit on that.
+        self::assertSame(200, (new CurlTransport())->send(new Request('GET', self::$base . '/echo'), 10.0)->status);
     }
 
     public function testNoServerIsAFailureThatMayBeRepeated(): void

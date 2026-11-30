@@ -16,6 +16,8 @@ use Esimba\Sdk\Services\AccountService;
 use Esimba\Sdk\Services\BundlesService;
 use Esimba\Sdk\Services\LinesService;
 use Esimba\Sdk\Services\OrdersService;
+use Esimba\Sdk\Services\RefundsService;
+use Esimba\Sdk\Services\SandboxService;
 use Esimba\Sdk\Testing\FakeTransport;
 use Psr\Log\LoggerInterface;
 use Psr\SimpleCache\CacheInterface;
@@ -41,6 +43,10 @@ final class Esimba
     private ?LinesService $lines = null;
 
     private ?OrdersService $orders = null;
+
+    private ?RefundsService $refunds = null;
+
+    private ?SandboxService $sandbox = null;
 
     private Sleeper $sleeper;
 
@@ -101,5 +107,16 @@ final class Esimba
     public function orders(): OrdersService
     {
         return $this->orders ??= new OrdersService($this->sender, $this->sleeper);
+    }
+
+    public function refunds(): RefundsService
+    {
+        return $this->refunds ??= new RefundsService($this->sender);
+    }
+
+    /** Calls that only the sandbox server answers. */
+    public function sandbox(): SandboxService
+    {
+        return $this->sandbox ??= new SandboxService($this->sender);
     }
 }

@@ -1,7 +1,7 @@
 # esimba.ai PHP SDK
 
-PHP client for the esimba.ai partner API v2. **Work in progress, not released yet:** the request
-plumbing, the catalogue, the account, lines and orders are in place; refunds, the sandbox call and webhooks are not.
+PHP client for the esimba.ai partner API v2. **Work in progress, not released yet:** every call of the
+API and the check of incoming webhooks are in place; the documentation and the examples are not.
 
 Requires PHP 8.3 or newer with the `curl` and `json` extensions.
 
@@ -71,6 +71,38 @@ If you pass your own HTTP client (`Psr18Transport`), make it open a new connecti
 A client built on libcurl otherwise sends a write again by itself when a kept connection dies
 without an answer, and the order is placed twice. For Guzzle: `'curl' => [CURLOPT_FRESH_CONNECT => true]`.
 The default transport does this already.
+
+Refunds, and the one call only the sandbox server has:
+
+```php
+$refund = $esimba->refunds()->request(['8910300000005211234'], 'Ordered by mistake');   // $refund['refund_id']
+$esimba->sandbox()->simulateUsage('8910300000005211234', usedMb: 300);
+```
+
+Webhooks are checked without an Esimba object, with the webhook key of the account:
+
+```php
+use Esimba\Sdk\Exception\WebhookVerificationException;
+use Esimba\Sdk\Webhook\EventType;
+use Esimba\Sdk\Webhook\Webhooks;
+
+try {
+    $event = Webhooks::verify(file_get_contents('php://input'), $_SERVER['HTTP_X_KEEPGO_SIGNATURE'] ?? null, $webhookKey);
+    // In Laravel: Webhooks::verify($request->getContent(), $request->header(Webhooks::SIGNATURE_HEADER), $webhookKey)
+} catch (WebhookVerificationException $e) {
+    // $e->cameFromTheServer() is false for a missing or a wrong signature: someone else is calling this address.
+    http_response_code(400);
+    exit;
+}
+
+if ($event->type === EventType::SIMCARD_USAGE_LOW_DATA) {
+    // $event->data is the line; $event->id is the same on a delivery that is tried again
+}
+```
+
+Pass the body byte for byte as it came: the signature is made over it. An event older than an hour
+is refused (the fourth argument changes that); a delivery that failed is tried again with the same
+`id`, so remember the ids you have handled.
 
 ## Development
 
