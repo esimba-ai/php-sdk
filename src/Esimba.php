@@ -71,6 +71,28 @@ final class Esimba
     }
 
     /**
+     * A new Idempotency-Key (a random UUID) for an order, a refill or addPlan(). Make it and save
+     * it next to your own record of the order before the call, and pass it in
+     * `new RequestOptions(idempotencyKey: $key)`: a queue job that is run again then sends the same
+     * key, and when the first try ended well the server answers with its result instead of ordering
+     * again. The key lowers the chance of a second order and does not rule it out: a first try that
+     * failed half-way, or one still running after about half a minute, is carried out again, and
+     * the server remembers a key for 24 hours only. So after a failure look at
+     * `$e->certainlyNotPerformed()` and, when it is false, at the account's lines and transactions
+     * before running the job again. One key is for one order, or for one refill of one line; the
+     * server tells keys apart by the kind of call, not by the line, so a key used again for another
+     * line answers with the first line's result.
+     */
+    public static function newIdempotencyKey(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0F) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3F) | 0x80);
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+    }
+
+    /**
      * An SDK for your tests: no network, answers come from the FakeTransport, nothing is retried,
      * and waiting for an asynchronous order does not really wait.
      *

@@ -34,7 +34,7 @@ final class RefundsAndSandboxTest extends TestCase
     {
         $this->transport->push(FakeTransport::json(['status' => 'Request accepted', 'refund_id' => 'ref_144f6d622711']));
 
-        $response = $this->esimba->refunds()->request([self::ICCID, '8910300000005211235'], 'Παραγγέλθηκε κατά λάθος');
+        $response = $this->esimba->refunds()->create([self::ICCID, '8910300000005211235'], 'Παραγγέλθηκε κατά λάθος');
 
         $request = $this->transport->requests()[0];
         self::assertSame('POST', $request->method);
@@ -54,7 +54,7 @@ final class RefundsAndSandboxTest extends TestCase
     {
         $this->transport->push(FakeTransport::json(['status' => 'Request accepted', 'refund_id' => 'ref_0a1b2c3d4e5f']));
 
-        $this->esimba->refunds()->request(['first' => self::ICCID, 7 => '8910300000005211235'], 'x');
+        $this->esimba->refunds()->create(['first' => self::ICCID, 7 => '8910300000005211235'], 'x');
 
         self::assertStringContainsString('"iccids":["' . self::ICCID . '","8910300000005211235"]', (string) $this->transport->requests()[0]->body);
     }
@@ -90,7 +90,7 @@ final class RefundsAndSandboxTest extends TestCase
         $this->transport->push(FakeTransport::json($body, $status), FakeTransport::json(['status' => 'Request accepted', 'refund_id' => 'ref_0a1b2c3d4e5f']));
 
         try {
-            $this->esimba->refunds()->request([self::ICCID], 'Ordered by mistake');
+            $this->esimba->refunds()->create([self::ICCID], 'Ordered by mistake');
             self::fail('Expected ' . $class);
         } catch (\Esimba\Sdk\Exception\ApiException $e) {
             self::assertInstanceOf($class, $e);
@@ -130,14 +130,14 @@ final class RefundsAndSandboxTest extends TestCase
     {
         $i = self::ICCID;
 
-        yield 'refund of nothing' => [static fn (Esimba $k): mixed => $k->refunds()->request([], 'x')];
-        yield 'refund of 101 lines' => [static fn (Esimba $k): mixed => $k->refunds()->request(array_map(static fn (int $n): string => (string) (8910300000005200000 + $n), range(1, 101)), 'x')];
-        yield 'refund, an iccid as a number' => [static fn (Esimba $k): mixed => $k->refunds()->request([8910300000005211234], 'x')];
-        yield 'refund, an iccid with a path in it' => [static fn (Esimba $k): mixed => $k->refunds()->request([$i, '../lines'], 'x')];
-        yield 'refund, an iccid twice' => [static fn (Esimba $k): mixed => $k->refunds()->request([$i, $i], 'x')];
-        yield 'refund without a reason' => [static fn (Esimba $k): mixed => $k->refunds()->request([$i], '  ')];
+        yield 'refund of nothing' => [static fn (Esimba $k): mixed => $k->refunds()->create([], 'x')];
+        yield 'refund of 101 lines' => [static fn (Esimba $k): mixed => $k->refunds()->create(array_map(static fn (int $n): string => (string) (8910300000005200000 + $n), range(1, 101)), 'x')];
+        yield 'refund, an iccid as a number' => [static fn (Esimba $k): mixed => $k->refunds()->create([8910300000005211234], 'x')];
+        yield 'refund, an iccid with a path in it' => [static fn (Esimba $k): mixed => $k->refunds()->create([$i, '../lines'], 'x')];
+        yield 'refund, an iccid twice' => [static fn (Esimba $k): mixed => $k->refunds()->create([$i, $i], 'x')];
+        yield 'refund without a reason' => [static fn (Esimba $k): mixed => $k->refunds()->create([$i], '  ')];
         yield 'refund with an idempotency key' => [
-            static fn (Esimba $k): mixed => $k->refunds()->request([$i], 'x', new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11')),
+            static fn (Esimba $k): mixed => $k->refunds()->create([$i], 'x', new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11')),
         ];
         yield 'usage of 0 MB' => [static fn (Esimba $k): mixed => $k->sandbox()->simulateUsage($i, 0)];
         yield 'usage above the limit' => [static fn (Esimba $k): mixed => $k->sandbox()->simulateUsage($i, 1_048_577)];
@@ -162,7 +162,7 @@ final class RefundsAndSandboxTest extends TestCase
     {
         $this->transport->push(FakeTransport::json(['status' => 'Request accepted', 'refund_id' => 'ref_0a1b2c3d4e5f']), FakeTransport::json(['ack' => 'success', 'used_mb' => 1]));
 
-        $this->esimba->refunds()->request(array_map(static fn (int $n): string => (string) (8910300000005200000 + $n), range(1, 100)), 'x');
+        $this->esimba->refunds()->create(array_map(static fn (int $n): string => (string) (8910300000005200000 + $n), range(1, 100)), 'x');
         $this->esimba->sandbox()->simulateUsage(self::ICCID, 1_048_576);
 
         self::assertCount(2, $this->transport->requests());
@@ -176,7 +176,7 @@ final class RefundsAndSandboxTest extends TestCase
         );
 
         try {
-            $this->esimba->refunds()->request([self::ICCID], 'Ordered by mistake');
+            $this->esimba->refunds()->create([self::ICCID], 'Ordered by mistake');
             self::fail('Expected a ServerException');
         } catch (\Esimba\Sdk\Exception\ServerException) {
             // The request may have been filed: a second one would be a second refund request.

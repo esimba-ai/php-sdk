@@ -5,14 +5,33 @@ declare(strict_types=1);
 namespace Esimba\Sdk;
 
 use Esimba\Sdk\Exception\ConfigException;
+use Esimba\Sdk\Exception\NotSerializableException;
 
 /**
- * Connection settings of one partner account. Immutable. The keys are masked in var_dump, print_r
- * and json_encode output, so a config that ends up in a log does not give them away.
+ * Connection settings of one partner account. Immutable.
+ *
+ * The API keys are not kept in the object, so nothing that prints an object gives them away:
+ * var_dump, print_r, var_export, json_encode, a cast to an array, and the dumpers built on that
+ * cast (dd() and dump() in Laravel) show the settings without the keys. Read them with apiKey()
+ * and accessToken(). The config cannot be serialized, and neither can an Esimba object, which
+ * holds it: it would come back from a queue without its keys. Give the job the name of the account
+ * and build the config inside the job.
  */
-final readonly class Config implements \JsonSerializable
+final class Config implements \JsonSerializable
 {
-    public string $baseUrl;
+    /**
+     * The keys of every config, by the handle each config holds. A static of the class is in no
+     * dump of an object, and an entry goes away with the last config (or copy of it) that holds
+     * its handle.
+     *
+     * @var \WeakMap<object, array{string, string}>|null
+     */
+    private static ?\WeakMap $keys = null;
+
+    public readonly string $baseUrl;
+
+    /** What the keys are found by. An empty object: a copy of the config shares it, and with it the keys. */
+    private readonly object $keysHandle;
 
     /**
      * @param string      $baseUrl         API root including the version, e.g. https://myaccount.esimba.ai/api/v2
@@ -29,14 +48,14 @@ final readonly class Config implements \JsonSerializable
      */
     public function __construct(
         string $baseUrl,
-        #[\SensitiveParameter] public string $apiKey,
-        #[\SensitiveParameter] public string $accessToken,
-        public float $timeout = 30.0,
-        public int $retries = 3,
-        public ?string $userAgent = null,
-        public bool $autoIdempotency = true,
-        public bool $allowInsecureHttp = false,
-        public int $cacheTtl = 3600,
+        #[\SensitiveParameter] string $apiKey,
+        #[\SensitiveParameter] string $accessToken,
+        public readonly float $timeout = 30.0,
+        public readonly int $retries = 3,
+        public readonly ?string $userAgent = null,
+        public readonly bool $autoIdempotency = true,
+        public readonly bool $allowInsecureHttp = false,
+        public readonly int $cacheTtl = 3600,
     ) {
         $baseUrl = rtrim(trim($baseUrl), '/');
         $parts = parse_url($baseUrl);
@@ -75,6 +94,19 @@ final readonly class Config implements \JsonSerializable
         }
 
         $this->baseUrl = $baseUrl;
+        $this->keysHandle = new \stdClass();
+        self::$keys ??= new \WeakMap();
+        self::$keys[$this->keysHandle] = [$apiKey, $accessToken];
+    }
+
+    public function apiKey(): string
+    {
+        return $this->keyAt(0);
+    }
+
+    public function accessToken(): string
+    {
+        return $this->keyAt(1);
     }
 
     /**
@@ -137,6 +169,26 @@ final readonly class Config implements \JsonSerializable
     }
 
     /**
+     * @return never
+     *
+     * @throws NotSerializableException always
+     */
+    public function __serialize(): array
+    {
+        throw new NotSerializableException('An Esimba config holds the API keys and cannot be serialized: build it where it is used, e.g. inside the queue job');
+    }
+
+    /**
+     * @param array<array-key, mixed> $data
+     *
+     * @throws NotSerializableException always
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new NotSerializableException('An Esimba config cannot be unserialized');
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function jsonSerialize(): array
@@ -160,6 +212,17 @@ final readonly class Config implements \JsonSerializable
             'allowInsecureHttp' => $this->allowInsecureHttp,
             'cacheTtl'          => $this->cacheTtl,
         ];
+    }
+
+    private function keyAt(int $index): string
+    {
+        $keys = self::$keys[$this->keysHandle] ?? null;
+        if ($keys === null) {
+            // Not reachable through the constructor; an object made around it (by reflection) has no keys.
+            throw new ConfigException('This config was not made by its constructor and has no keys');
+        }
+
+        return $keys[$index];
     }
 
     /** A host on this machine: nothing sent to it leaves the machine. */

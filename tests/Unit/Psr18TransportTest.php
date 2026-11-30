@@ -69,7 +69,8 @@ final class Psr18TransportTest extends TestCase
         $other = new class ('malformed request') extends \RuntimeException implements ClientExceptionInterface {
         };
 
-        $foreign = new \LogicException('the client is misconfigured');
+        // A client that quotes the whole address in its words, as common ones do.
+        $foreign = new \LogicException('cURL error 28: Operation timed out (see https://curl.test/errors) for https://a.test/api/v2/lines?secret=1');
 
         foreach ([[$network, true], [$other, false], [$foreign, false]] as [$failure, $retryable]) {
             $client = new class ($failure) implements ClientInterface {
@@ -90,6 +91,7 @@ final class Psr18TransportTest extends TestCase
                 self::assertSame($retryable, $e->isRetryable());
                 self::assertSame($failure, $e->getPrevious());
                 self::assertStringNotContainsString('secret', $e->getMessage());
+                self::assertStringStartsWith('GET https://a.test/api/v2/lines failed: ', $e->getMessage());
             }
         }
     }

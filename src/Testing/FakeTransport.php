@@ -77,7 +77,7 @@ final class FakeTransport implements Transport
 
         $reply = array_shift($this->replies);
         if ($reply === null) {
-            throw new \LogicException(sprintf('FakeTransport has no answer queued for %s %s', $request->method, $request->url));
+            throw new NoAnswerQueuedException(sprintf('FakeTransport has no answer queued for %s %s', $request->method, $request->url));
         }
         if ($reply instanceof \Throwable) {
             throw $reply;

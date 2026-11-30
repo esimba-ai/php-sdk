@@ -6,6 +6,9 @@ namespace Esimba\Sdk\Tests\Unit;
 
 use Esimba\Sdk\Config;
 use Esimba\Sdk\Exception\ConfigException;
+use Esimba\Sdk\Exception\EsimbaThrowable;
+use Esimba\Sdk\Exception\NotSerializableException;
+use Esimba\Sdk\Esimba;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -39,8 +42,8 @@ final class ConfigTest extends TestCase
         self::assertSame(0, $config->retries);
         self::assertSame('shop/1.0', $config->userAgent);
         self::assertFalse($config->autoIdempotency);
-        self::assertSame('k', $config->apiKey);
-        self::assertSame('t', $config->accessToken);
+        self::assertSame('k', $config->apiKey());
+        self::assertSame('t', $config->accessToken());
     }
 
     /**
@@ -117,6 +120,67 @@ final class ConfigTest extends TestCase
             self::assertStringNotContainsString('secret-token', $dump);
             self::assertStringContainsString('https://a.test/api/v2', $dump);
             self::assertStringContainsString('cacheTtl', $dump);
+        }
+    }
+
+    public function testNothingThatPrintsAnObjectShowsTheKeys(): void
+    {
+        $config = new Config('https://a.test/api/v2', 'secret-key', 'secret-token');
+        $esimba = new Esimba($config);
+
+        ob_start();
+        var_dump($config, $esimba);
+        $dumps = [
+            'var_dump'   => (string) ob_get_clean(),
+            'print_r'    => print_r($config, true) . print_r($esimba, true),
+            'var_export' => var_export($config, true),
+            // What dd() and dump() of Laravel are built on.
+            'array cast' => print_r((array) $config, true),
+            'json'       => (string) json_encode(['config' => $config], JSON_UNESCAPED_SLASHES),
+        ];
+
+        foreach ($dumps as $how => $dump) {
+            self::assertStringNotContainsString('secret-key', $dump, $how);
+            self::assertStringNotContainsString('secret-token', $dump, $how);
+            self::assertStringContainsString('https://a.test/api/v2', $dump, $how);
+        }
+        // No property of the object holds them, whatever its visibility.
+        foreach ((new \ReflectionObject($config))->getProperties() as $property) {
+            if (! $property->isStatic()) {
+                self::assertStringNotContainsString('secret', print_r($property->getValue($config), true), $property->getName());
+            }
+        }
+    }
+
+    public function testTheKeysAreReadByTheirMethodsAndACopyKeepsThem(): void
+    {
+        $config = new Config('https://a.test/api/v2', 'secret-key', 'secret-token');
+        $other = new Config('https://b.test/api/v2', 'other-key', 'other-token');
+        $copy = clone $config;
+
+        self::assertSame(['secret-key', 'secret-token'], [$config->apiKey(), $config->accessToken()]);
+        self::assertSame(['secret-key', 'secret-token'], [$copy->apiKey(), $copy->accessToken()]);
+        self::assertSame(['other-key', 'other-token'], [$other->apiKey(), $other->accessToken()]);
+
+        // The copy holds the keys by itself, after the original is gone.
+        unset($config);
+        gc_collect_cycles();
+        self::assertSame('secret-key', $copy->apiKey());
+    }
+
+    public function testAConfigCannotBeSerializedWithItsKeys(): void
+    {
+        $config = new Config('https://a.test/api/v2', 'secret-key', 'secret-token');
+
+        foreach ([$config, new Esimba($config), ['job' => ['config' => $config]]] as $value) {
+            try {
+                serialize($value);
+                self::fail('Expected a NotSerializableException');
+            } catch (EsimbaThrowable $e) {
+                self::assertInstanceOf(NotSerializableException::class, $e);
+                self::assertStringContainsString('cannot be serialized', $e->getMessage());
+                self::assertStringNotContainsString('secret', $e->getMessage());
+            }
         }
     }
 

@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Tests\Unit;
 
-use Esimba\Sdk\Exception\ApiException;
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\RateLimitException;
 use Esimba\Sdk\Exception\ServerException;
+use Esimba\Sdk\Exception\UnexpectedResponseException;
 use Esimba\Sdk\Http\Response;
 use Esimba\Sdk\Esimba;
 use Esimba\Sdk\RequestOptions;
@@ -186,8 +186,8 @@ final class AccountServiceTest extends TestCase
 
         try {
             iterator_to_array($this->esimba->account()->iterateTransactions());
-            self::fail('Expected an ApiException');
-        } catch (ApiException $e) {
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
             self::assertSame('req-odd', $e->requestId());
             self::assertSame(200, $e->httpStatus());
             self::assertStringContainsString('"transactions":"none"', (string) $e->rawBody());
@@ -206,12 +206,37 @@ final class AccountServiceTest extends TestCase
         self::assertSame([5.0, 5.0], $this->transport->timeouts());
     }
 
-    public function testAPageWithoutALastPageNumberEndsTheLoop(): void
+    /**
+     * @param array<string, mixed> $page
+     */
+    #[DataProvider('pagesThatDoNotNameTheLastOne')]
+    public function testAPageThatDoesNotNameTheLastOneIsAnErrorNotTheEndOfTheList(array $page): void
     {
-        $this->transport->push(FakeTransport::json(['transactions' => ['data' => [['transaction_id' => 'a']], 'last_page' => '3']]));
+        $this->transport->push(FakeTransport::json(['transactions' => $page]));
 
-        self::assertSame(['a'], self::ids($this->esimba->account()->iterateTransactions()));
-        self::assertCount(1, $this->transport->requests());
+        $seen = [];
+        try {
+            foreach ($this->esimba->account()->iterateTransactions() as $record) {
+                $seen[] = $record['transaction_id'];
+            }
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
+            // Nothing of a page that cannot be trusted is handed over as the whole list.
+            self::assertSame([], $seen);
+            self::assertStringContainsString('last page', $e->getMessage());
+            self::assertCount(1, $this->transport->requests());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function pagesThatDoNotNameTheLastOne(): iterable
+    {
+        yield 'no last_page' => [['data' => [['transaction_id' => 'a']], 'total' => 10]];
+        yield 'last_page as text' => [['data' => [['transaction_id' => 'a']], 'last_page' => '3']];
+        yield 'last_page null' => [['data' => [['transaction_id' => 'a']], 'last_page' => null]];
+        yield 'an empty page without it' => [['data' => []]];
     }
 
     public function testARecordThatIsNotAnObjectIsAnError(): void
@@ -223,8 +248,8 @@ final class AccountServiceTest extends TestCase
             foreach ($this->esimba->account()->iterateTransactions() as $record) {
                 $seen[] = $record['transaction_id'];
             }
-            self::fail('Expected an ApiException');
-        } catch (ApiException) {
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException) {
             self::assertSame(['a'], $seen);
         }
     }

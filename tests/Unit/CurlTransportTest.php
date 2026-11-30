@@ -117,7 +117,7 @@ final class CurlTransportTest extends TestCase
         } catch (TransportException $e) {
             self::assertTrue($e->isRetryable());
             // The request was sent and nobody knows what the server did with it.
-            self::assertFalse($e->failedBeforeSending());
+            self::assertFalse($e->certainlyNotPerformed());
             self::assertLessThan(2.5, microtime(true) - $started);
             self::assertStringNotContainsString('secret', $e->getMessage());
         }
@@ -135,7 +135,7 @@ final class CurlTransportTest extends TestCase
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
             self::assertTrue($e->isRetryable());
-            self::assertTrue($e->failedBeforeSending());
+            self::assertTrue($e->certainlyNotPerformed());
         }
     }
 

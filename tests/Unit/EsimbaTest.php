@@ -6,7 +6,10 @@ namespace Esimba\Sdk\Tests\Unit;
 
 use Esimba\Sdk\Config;
 use Esimba\Sdk\Exception\AuthenticationException;
+use Esimba\Sdk\Exception\ConfigException;
+use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
+use Esimba\Sdk\Exception\EsimbaThrowable;
 use Esimba\Sdk\Exception\ServerException;
 use Esimba\Sdk\Http\Response;
 use Esimba\Sdk\Esimba;
@@ -79,6 +82,26 @@ final class EsimbaTest extends TestCase
         } catch (EsimbaException $e) {
             self::assertInstanceOf(AuthenticationException::class, $e);
             self::assertSame('Invalid keys', $e->getMessage());
+        }
+    }
+
+    public function testAMistakeInTheCallingCodeIsNotAFailedCall(): void
+    {
+        $mistakes = [
+            InvalidArgumentException::class => static fn (): mixed => Esimba::fake(new FakeTransport())->lines()->get('../lines'),
+            ConfigException::class          => static fn (): mixed => new Config('not a url', 'k', 't'),
+        ];
+
+        foreach ($mistakes as $class => $mistake) {
+            try {
+                $mistake();
+                self::fail('Expected a ' . $class);
+            } catch (EsimbaThrowable $e) {
+                self::assertInstanceOf($class, $e);
+                self::assertInstanceOf(\InvalidArgumentException::class, $e);
+                // A catch written for calls that fail must not swallow it.
+                self::assertNotContains(EsimbaException::class, class_parents($e));
+            }
         }
     }
 

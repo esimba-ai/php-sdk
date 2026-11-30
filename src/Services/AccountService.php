@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Services;
 
+use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
 use Esimba\Sdk\Http\RequestSender;
 use Esimba\Sdk\RequestOptions;
@@ -25,7 +26,8 @@ final class AccountService
     /**
      * Current balance of the account. `GET /account_balance`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function balance(?RequestOptions $options = null): ApiResponse
     {
@@ -39,7 +41,8 @@ final class AccountService
      * @param string|null $sortField    a field of a transaction record, e.g. created_at (the server's default)
      * @param string|null $commonFilter text to look for across the records, e.g. a part of an ICCID
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function transactions(
         int $page = 1,

@@ -6,10 +6,10 @@ namespace Esimba\Sdk\Tests\Unit;
 
 use Esimba\Sdk\Config;
 use Esimba\Sdk\ErrorCode;
-use Esimba\Sdk\Exception\BundleUnavailableException;
 use Esimba\Sdk\Exception\InvalidArgumentException;
+use Esimba\Sdk\Exception\InvalidRequestException;
 use Esimba\Sdk\Exception\NotFoundException;
-use Esimba\Sdk\Exception\RequestPendingException;
+use Esimba\Sdk\Exception\OrderPendingException;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Http\ErrorParser;
 use Esimba\Sdk\Http\RequestSender;
@@ -110,13 +110,13 @@ final class OrdersServiceTest extends TestCase
 
     public function testAnOrderIsNotSentAgainAfterATimeout(): void
     {
-        $this->transport->push(new TransportException('timeout', true), FakeTransport::json(['ack' => 'success']));
+        $this->transport->push(TransportException::noAnswer('timeout', true), FakeTransport::json(['ack' => 'success']));
 
         try {
             $this->orders->create(LineOrder::forBundle(42, 1024));
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
-            self::assertFalse($e->failedBeforeSending());
+            self::assertFalse($e->certainlyNotPerformed());
             self::assertCount(1, $this->transport->requests());
             // What the caller needs to repeat this very order later.
             self::assertSame($this->transport->requests()[0]->header('Idempotency-Key'), $e->idempotencyKey());
@@ -129,8 +129,9 @@ final class OrdersServiceTest extends TestCase
 
         try {
             $this->orders->create(LineOrder::forBundle(42, 1024));
-            self::fail('Expected a BundleUnavailableException');
-        } catch (BundleUnavailableException $e) {
+            self::fail('Expected an InvalidRequestException');
+        } catch (InvalidRequestException $e) {
+            // The bundle is on sale: it is the other call that orders it.
             self::assertSame(ErrorCode::ASYNC_ORDER_REQUIRED, $e->errorCode());
         }
     }
@@ -139,7 +140,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(self::state('processing'));
 
-        $response = $this->orders->request(self::REQUEST_ID);
+        $response = $this->orders->status(self::REQUEST_ID);
 
         $request = $this->transport->requests()[0];
         self::assertSame('GET', $request->method);
@@ -152,7 +153,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(self::state('completed'));
 
-        $response = $this->orders->waitForRequest(self::REQUEST_ID);
+        $response = $this->orders->waitUntilCompleted(self::REQUEST_ID);
 
         self::assertSame('completed', $response['status']);
         self::assertSame([], $this->sleeper->slept);
@@ -163,7 +164,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(self::state('processing'), self::state('processing'), self::state('completed'));
 
-        $response = $this->orders->waitForRequest(self::REQUEST_ID, 60.0, 5.0);
+        $response = $this->orders->waitUntilCompleted(self::REQUEST_ID, 60.0, 5.0);
 
         self::assertIsArray($response['result']);
         self::assertSame([5.0, 5.0], $this->sleeper->slept);
@@ -175,10 +176,10 @@ final class OrdersServiceTest extends TestCase
         $this->transport->push(self::state('processing'), self::state('processing'), self::state('processing'), self::state('processing'));
 
         try {
-            $this->orders->waitForRequest(self::REQUEST_ID, 10.0, 4.0);
-            self::fail('Expected a RequestPendingException');
-        } catch (RequestPendingException $e) {
-            self::assertSame(self::REQUEST_ID, $e->requestId());
+            $this->orders->waitUntilCompleted(self::REQUEST_ID, 10.0, 4.0);
+            self::fail('Expected a OrderPendingException');
+        } catch (OrderPendingException $e) {
+            self::assertSame(self::REQUEST_ID, $e->orderRequestId());
             self::assertSame('processing', $e->lastResponse()['status']);
             self::assertStringContainsString(self::REQUEST_ID, $e->getMessage());
             // 0 s, 4 s, 8 s: a fourth question would come at 12 s, past the 10 allowed.
@@ -196,7 +197,7 @@ final class OrdersServiceTest extends TestCase
 
         $this->expectException(NotFoundException::class);
 
-        $this->orders->waitForRequest(self::REQUEST_ID);
+        $this->orders->waitUntilCompleted(self::REQUEST_ID);
     }
 
     /**
@@ -205,12 +206,12 @@ final class OrdersServiceTest extends TestCase
     public static function wrongArguments(): iterable
     {
         yield 'synchronous order without a refill' => [static fn (OrdersService $o): mixed => $o->create(LineOrder::forBundle(42))];
-        yield 'request id is not a uuid' => [static fn (OrdersService $o): mixed => $o->request('42')];
-        yield 'request id with a path in it' => [static fn (OrdersService $o): mixed => $o->request('../lines')];
-        yield 'wait: request id' => [static fn (OrdersService $o): mixed => $o->waitForRequest('')];
-        yield 'wait: timeout 0' => [static fn (OrdersService $o): mixed => $o->waitForRequest(self::REQUEST_ID, 0.0)];
-        yield 'wait: endless timeout' => [static fn (OrdersService $o): mixed => $o->waitForRequest(self::REQUEST_ID, INF)];
-        yield 'wait: interval under a second' => [static fn (OrdersService $o): mixed => $o->waitForRequest(self::REQUEST_ID, 60.0, 0.5)];
+        yield 'request id is not a uuid' => [static fn (OrdersService $o): mixed => $o->status('42')];
+        yield 'request id with a path in it' => [static fn (OrdersService $o): mixed => $o->status('../lines')];
+        yield 'wait: request id' => [static fn (OrdersService $o): mixed => $o->waitUntilCompleted('')];
+        yield 'wait: timeout 0' => [static fn (OrdersService $o): mixed => $o->waitUntilCompleted(self::REQUEST_ID, 0.0)];
+        yield 'wait: endless timeout' => [static fn (OrdersService $o): mixed => $o->waitUntilCompleted(self::REQUEST_ID, INF)];
+        yield 'wait: interval under a second' => [static fn (OrdersService $o): mixed => $o->waitUntilCompleted(self::REQUEST_ID, 60.0, 0.5)];
     }
 
     /**
@@ -232,7 +233,7 @@ final class OrdersServiceTest extends TestCase
         $transport = (new FakeTransport())->push(self::state('processing'), self::state('processing'), self::state('completed'));
         $started = microtime(true);
 
-        $response = Esimba::fake($transport)->orders()->waitForRequest(self::REQUEST_ID, 60.0, 20.0);
+        $response = Esimba::fake($transport)->orders()->waitUntilCompleted(self::REQUEST_ID, 60.0, 20.0);
 
         self::assertSame('completed', $response['status']);
         self::assertLessThan(5.0, microtime(true) - $started);
@@ -242,7 +243,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(self::state('processing'), self::state('processing'), self::state('completed'));
 
-        $this->orders->waitForRequest(self::REQUEST_ID, 10.0, 4.0);
+        $this->orders->waitUntilCompleted(self::REQUEST_ID, 10.0, 4.0);
 
         // Asked at 0, 4 and 8 seconds of the 10 allowed; the configured timeout of a request is 30.
         $timeouts = $this->transport->timeouts();
@@ -257,7 +258,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(self::state('completed'));
 
-        $this->orders->waitForRequest(self::REQUEST_ID, 300.0);
+        $this->orders->waitUntilCompleted(self::REQUEST_ID, 300.0);
 
         self::assertSame([30.0], $this->transport->timeouts());
     }
@@ -272,9 +273,9 @@ final class OrdersServiceTest extends TestCase
         $this->transport->push(self::state('processing'), self::state('completed'));
 
         try {
-            $orders->waitForRequest(self::REQUEST_ID, 30.0, 3.0);
-            self::fail('Expected a RequestPendingException');
-        } catch (RequestPendingException $e) {
+            $orders->waitUntilCompleted(self::REQUEST_ID, 30.0, 3.0);
+            self::fail('Expected a OrderPendingException');
+        } catch (OrderPendingException $e) {
             self::assertStringContainsString('40 seconds', $e->getMessage());
             self::assertSame([], $this->sleeper->slept);
             self::assertCount(1, $this->transport->requests());
@@ -285,7 +286,7 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID]), self::state('completed'));
 
-        $response = $this->orders->waitForRequest(self::REQUEST_ID);
+        $response = $this->orders->waitUntilCompleted(self::REQUEST_ID);
 
         self::assertSame('completed', $response['status']);
         self::assertCount(2, $this->transport->requests());
@@ -293,35 +294,63 @@ final class OrdersServiceTest extends TestCase
 
     public function testAQuestionCutShortAtTheEndOfTheWaitMeansStillPendingNotABrokenNetwork(): void
     {
-        $this->transport->push(self::state('processing'), new TransportException('GET timed out', true));
+        $this->transport->push(self::state('processing'), TransportException::noAnswer('GET timed out', true));
 
         try {
             // Asked at 0 and at 3 seconds of the 4 allowed: the second question has a second and does not make it.
-            $this->orders->waitForRequest(self::REQUEST_ID, 4.0, 3.0);
-            self::fail('Expected a RequestPendingException');
-        } catch (RequestPendingException $e) {
+            $this->orders->waitUntilCompleted(self::REQUEST_ID, 4.0, 3.0);
+            self::fail('Expected a OrderPendingException');
+        } catch (OrderPendingException $e) {
             self::assertSame('processing', $e->lastResponse()['status']);
             self::assertInstanceOf(TransportException::class, $e->getPrevious());
             self::assertEqualsWithDelta(1.0, $this->transport->timeouts()[1], 0.2);
         }
     }
 
+    public function testNoConnectionWhenThereIsNoTimeToAskAgainIsToldAsStillPendingWithTheFailureAsItsCause(): void
+    {
+        $this->transport->push(self::state('processing'), TransportException::neverSent('connection refused'));
+
+        try {
+            $this->orders->waitUntilCompleted(self::REQUEST_ID, 4.0, 3.0);
+            self::fail('Expected an OrderPendingException');
+        } catch (OrderPendingException $e) {
+            // The last answer known, and what happened to the question after it.
+            self::assertSame('processing', $e->lastResponse()['status']);
+            self::assertInstanceOf(TransportException::class, $e->getPrevious());
+            self::assertSame('connection refused', $e->getPrevious()->getMessage());
+        }
+    }
+
+    public function testAFailureAnotherTryWouldNotPassIsNotCalledPendingEvenAtTheEndOfTheWait(): void
+    {
+        // The same moment as above, but the question did not run out of time: it broke.
+        $this->transport->push(self::state('processing'), TransportException::noAnswer('a bug in the transport'));
+
+        try {
+            $this->orders->waitUntilCompleted(self::REQUEST_ID, 4.0, 3.0);
+            self::fail('Expected a TransportException');
+        } catch (TransportException $e) {
+            self::assertSame('a bug in the transport', $e->getMessage());
+        }
+    }
+
     public function testANetworkFailureWithTimeStillLeftIsANetworkFailure(): void
     {
-        $this->transport->push(self::state('processing'), new TransportException('certificate', false));
+        $this->transport->push(self::state('processing'), TransportException::noAnswer('certificate'));
 
         $this->expectException(TransportException::class);
 
-        $this->orders->waitForRequest(self::REQUEST_ID, 60.0, 3.0);
+        $this->orders->waitUntilCompleted(self::REQUEST_ID, 60.0, 3.0);
     }
 
     public function testAFirstQuestionThatFailsIsNotCalledPending(): void
     {
-        $this->transport->push(new TransportException('certificate', false));
+        $this->transport->push(TransportException::noAnswer('certificate'));
 
         $this->expectException(TransportException::class);
 
         // Nothing is known about the order yet: there is no "last answer" to report.
-        $this->orders->waitForRequest(self::REQUEST_ID, 2.0, 3.0);
+        $this->orders->waitUntilCompleted(self::REQUEST_ID, 2.0, 3.0);
     }
 }

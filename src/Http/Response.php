@@ -13,7 +13,8 @@ final readonly class Response
     public array $headers;
 
     /**
-     * @param array<string, string> $headers name => value, any case
+     * @param array<string, string|list<string>> $headers name => value, any case. A value that is a list, as
+     *                                                    PSR-7 gives headers, is joined with ", "
      */
     public function __construct(
         public int $status,
@@ -23,9 +24,25 @@ final readonly class Response
         $normalized = [];
         foreach ($headers as $name => $value) {
             // PHP turns a numeric name ("123") into an integer key.
-            $normalized[strtolower((string) $name)] = $value;
+            $normalized[strtolower((string) $name)] = self::headerValue($value);
         }
         $this->headers = $normalized;
+    }
+
+    /**
+     * Whatever a transport hands over, header() answers with a string: a header of a shape that
+     * was not expected must not break the reading of a refusal.
+     */
+    private static function headerValue(mixed $value): string
+    {
+        $parts = [];
+        foreach (is_array($value) ? $value : [$value] as $part) {
+            if (is_scalar($part) || $part instanceof \Stringable) {
+                $parts[] = (string) $part;
+            }
+        }
+
+        return implode(', ', $parts);
     }
 
     /** Header by name, case-insensitive. */

@@ -6,7 +6,7 @@ namespace Esimba\Sdk\Services;
 
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
-use Esimba\Sdk\Exception\RequestPendingException;
+use Esimba\Sdk\Exception\OrderPendingException;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Http\RequestSender;
 use Esimba\Sdk\Http\Sleeper;
@@ -21,14 +21,23 @@ use Esimba\Sdk\Response\ApiResponse;
  * which answers with a request id to ask about later; the server refuses the wrong one with the
  * codes async_order_required and sync_order_required.
  *
- * Both calls charge the account and carry an Idempotency-Key. The SDK waits at least 90 seconds
- * for them (the server may be waiting for a card payment), so their place is a queue job or a
- * console command rather than a web request. They are sent again by themselves only when the first try certainly
- * did not start. After a timeout or a server failure the error comes to you, because
- * the order may have gone through. Look at the account's lines and transactions first. Repeating
- * the call with the same `idempotencyKey` in RequestOptions is safe only when the first try ended
- * well: the server then answers with its result. A first try that failed half-way, or is still
- * running, is carried out again. The key the failed call went with is in the exception:
+ * Both calls charge the account and carry an Idempotency-Key (unless idempotency is off in the
+ * config and no key is given). The SDK waits at least 90 seconds for them (the server may be
+ * waiting for a card payment), so their place is a queue job or a console command rather than a
+ * web request; give the job more time than that, or the queue runs it a second time while the
+ * first is still waiting. They are sent again by themselves only when the first try certainly
+ * did not start.
+ *
+ * Without a key of your own every call gets a new one, so a job that is run again places a second
+ * order. Make the key with Esimba::newIdempotencyKey(), save it with your record of the order
+ * before the call and pass it in RequestOptions; one key for one order.
+ *
+ * When a call fails, `$e->certainlyNotPerformed()` tells whether the order may simply be made
+ * again. When it is false the order may have gone through: look at the account's lines and
+ * transactions first. Repeating the call with the same key is safe when the first try ended well
+ * (the server answers with its result, for 24 hours) and for about half a minute while it is still running (the
+ * server answers idempotency_conflict). A first try that failed half-way, or one that runs longer,
+ * is carried out again. The key the failed call went with is in the exception:
  * `$e->idempotencyKey()`.
  */
 final class OrdersService
@@ -53,7 +62,8 @@ final class OrdersService
      * The answer has two shapes: for one line `['sim_card']` is the line (`iccid`, `lpa_code`),
      * for several it is a list of them.
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function create(LineOrder $order, ?RequestOptions $options = null): ApiResponse
     {
@@ -68,9 +78,10 @@ final class OrdersService
      * Places an order that is carried out later; the account is charged at once.
      * `POST /line/create_async`
      *
-     * The answer holds `['request_id']`: pass it to waitForRequest() or request().
+     * The answer holds `['request_id']`, the id of the order: pass it to waitUntilCompleted() or status().
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function createAsync(LineOrder $order, ?RequestOptions $options = null): ApiResponse
     {
@@ -83,11 +94,12 @@ final class OrdersService
      * `['status']` is "processing" or "completed"; when completed, the lines are in
      * `['result']['sim_cards']`.
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
-    public function request(string $requestId, ?RequestOptions $options = null): ApiResponse
+    public function status(string $orderRequestId, ?RequestOptions $options = null): ApiResponse
     {
-        return $this->ask($requestId, $options, null);
+        return $this->ask($orderRequestId, $options, null);
     }
 
     /**
@@ -98,14 +110,18 @@ final class OrdersService
      *                        is cut short to fit
      * @param float $interval seconds between the questions, 1 or more; each is one request against the per-minute limit
      *
-     * @throws RequestPendingException when the order is still being processed after $timeout seconds
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws OrderPendingException when the order is still being processed after $timeout seconds. Also when the
+     *                                 last question got no answer and there was no time left for another: the
+     *                                 last answer known is "processing", and what happened to that question (a
+     *                                 timeout, no connection) is in getPrevious()
      * @throws EsimbaException         when a question itself fails. The server answers any trouble of its own
      *                                 with "request not found", so a NotFoundException in the middle of waiting
-     *                                 does not mean the order is gone: ask again with request()
+     *                                 does not mean the order is gone: ask again with status()
      */
-    public function waitForRequest(string $requestId, float $timeout = 60.0, float $interval = 3.0, ?RequestOptions $options = null): ApiResponse
+    public function waitUntilCompleted(string $orderRequestId, float $timeout = 60.0, float $interval = 3.0, ?RequestOptions $options = null): ApiResponse
     {
-        self::requestId($requestId);
+        self::orderRequestId($orderRequestId);
         if (! is_finite($timeout) || $timeout <= 0) {
             throw new InvalidArgumentException('timeout must be a finite number greater than zero');
         }
@@ -123,13 +139,16 @@ final class OrdersService
             $waited = max($now() - $started, $slept);
             try {
                 // A question gets no longer than is left of the wait, its retries included.
-                $response = $this->ask($requestId, $options, max(0.0, $timeout - $waited));
+                $response = $this->ask($orderRequestId, $options, max(0.0, $timeout - $waited));
             } catch (TransportException $e) {
                 $waited = max($now() - $started, $slept);
-                if ($last !== null && $waited + $interval > $timeout) {
-                    // The wait ran out while this question was unanswered: it was cut short to fit, so
-                    // this says the order is still pending, not that the network failed.
-                    throw new RequestPendingException($requestId, $last, $waited, $e);
+                if ($last !== null && $e->isRetryable() && $waited + $interval > $timeout) {
+                    // The wait is over, there is no time to ask again, and the last answer known says
+                    // "processing": that is what the caller is told, with this failure as its cause.
+                    // Mostly it is the question cut short to fit the wait; a connection refused in the
+                    // last seconds ends here too. A failure another try would not pass (a bad
+                    // certificate, a broken transport) is told as itself.
+                    throw new OrderPendingException($orderRequestId, $last, $waited, $e);
                 }
 
                 throw $e;
@@ -141,7 +160,7 @@ final class OrdersService
 
             $waited = max($now() - $started, $slept);
             if ($waited + $interval > $timeout) {
-                throw new RequestPendingException($requestId, $response, $waited);
+                throw new OrderPendingException($orderRequestId, $response, $waited);
             }
 
             $this->sleeper->sleep($interval);
@@ -149,17 +168,17 @@ final class OrdersService
         }
     }
 
-    private function ask(string $requestId, ?RequestOptions $options, ?float $within): ApiResponse
+    private function ask(string $orderRequestId, ?RequestOptions $options, ?float $within): ApiResponse
     {
-        return $this->sender->get(RequestSender::path('request/%s', self::requestId($requestId)), [], $options, $within);
+        return $this->sender->get(RequestSender::path('request/%s', self::orderRequestId($orderRequestId)), [], $options, $within);
     }
 
-    private static function requestId(string $requestId): string
+    private static function orderRequestId(string $orderRequestId): string
     {
-        if (preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i', $requestId) !== 1) {
-            throw new InvalidArgumentException('requestId must be the UUID an asynchronous order answered with');
+        if (preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i', $orderRequestId) !== 1) {
+            throw new InvalidArgumentException('orderRequestId must be the UUID an asynchronous order answered with');
         }
 
-        return $requestId;
+        return $orderRequestId;
     }
 }

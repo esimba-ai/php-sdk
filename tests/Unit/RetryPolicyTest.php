@@ -48,8 +48,8 @@ final class RetryPolicyTest extends TestCase
     {
         $policy = new RetryPolicy(3);
 
-        self::assertTrue($policy->shouldRetry(1, Repeat::Always, null, new TransportException('timeout', true)));
-        self::assertFalse($policy->shouldRetry(1, Repeat::Always, null, new TransportException('certificate', false)));
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, null, TransportException::noAnswer('timeout', true)));
+        self::assertFalse($policy->shouldRetry(1, Repeat::Always, null, TransportException::noAnswer('certificate')));
     }
 
     public function testAConflictOverTheKeyIsNeverWaitedOut(): void
@@ -63,7 +63,7 @@ final class RetryPolicyTest extends TestCase
 
     public function testAFailureBeforeSendingThatCannotPassIsNotRepeated(): void
     {
-        self::assertFalse((new RetryPolicy(3))->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('bad proxy name', false, null, true)));
+        self::assertFalse((new RetryPolicy(3))->shouldRetry(1, Repeat::IfNotStarted, null, TransportException::neverSent('bad proxy name', false)));
     }
 
     public function testDelayDoublesAndAddsUpToAQuarter(): void
@@ -108,13 +108,13 @@ final class RetryPolicyTest extends TestCase
 
         // Turned away before it ran.
         self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null));
-        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('no connection', true, null, true)));
+        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, null, TransportException::neverSent('no connection')));
 
         // May have run, or be running still. A 503 too: on a write it can only come from a proxy.
         foreach ([500, 502, 503, 504] as $status) {
             self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response($status), null), (string) $status);
         }
-        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('timeout', true)));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, null, TransportException::noAnswer('timeout', true)));
         self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(422), null));
         self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(409), null));
 

@@ -47,7 +47,6 @@ final class ErrorParser
         ErrorCode::PAYMENT_NOT_FOUND              => NotFoundException::class,
         ErrorCode::REFILLS_NOT_FOUND              => NotFoundException::class,
         ErrorCode::NOT_FOUND                      => NotFoundException::class,
-        ErrorCode::METHOD_NOT_ALLOWED             => NotFoundException::class,
 
         ErrorCode::VALIDATION_FAILED              => InvalidRequestException::class,
         ErrorCode::INVALID_PARAMETER              => InvalidRequestException::class,
@@ -55,15 +54,18 @@ final class ErrorParser
         ErrorCode::INVALID_COUNTRY_CODE           => InvalidRequestException::class,
         ErrorCode::REFILL_NOT_AVAILABLE           => InvalidRequestException::class,
         ErrorCode::REFILL_AMOUNT_BELOW_MINIMUM    => InvalidRequestException::class,
+        ErrorCode::METHOD_NOT_ALLOWED             => InvalidRequestException::class,
+        // The bundle is there to be sold; it is the call that has to change: the other of create()
+        // and createAsync(), or fewer lines in one order.
+        ErrorCode::ASYNC_ORDER_REQUIRED           => InvalidRequestException::class,
+        ErrorCode::SYNC_ORDER_REQUIRED            => InvalidRequestException::class,
+        ErrorCode::ORDER_LIMIT_EXCEEDED           => InvalidRequestException::class,
 
         ErrorCode::BUNDLE_OUT_OF_STOCK            => BundleUnavailableException::class,
         ErrorCode::BUNDLE_ARCHIVED                => BundleUnavailableException::class,
         ErrorCode::BUNDLE_NOT_PURCHASABLE         => BundleUnavailableException::class,
         ErrorCode::BUNDLE_TYPE_NOT_AVAILABLE      => BundleUnavailableException::class,
         ErrorCode::BUNDLE_TYPE_NOT_SUPPORTED      => BundleUnavailableException::class,
-        ErrorCode::ASYNC_ORDER_REQUIRED           => BundleUnavailableException::class,
-        ErrorCode::SYNC_ORDER_REQUIRED            => BundleUnavailableException::class,
-        ErrorCode::ORDER_LIMIT_EXCEEDED           => BundleUnavailableException::class,
 
         ErrorCode::PAYMENT_FAILED                 => PaymentException::class,
         ErrorCode::CHECKOUT_REJECTED              => PaymentException::class,
@@ -72,7 +74,6 @@ final class ErrorParser
         ErrorCode::PAYMENT_METHOD_MISSING         => PaymentException::class,
         ErrorCode::PARTNER_PAYMENTS_DISABLED      => PaymentException::class,
         ErrorCode::PAYMENT_FLOW_NOT_AVAILABLE     => PaymentException::class,
-        ErrorCode::ORDER_ID_REUSED                => PaymentException::class,
 
         ErrorCode::LINE_BLOCKED                   => LineStateException::class,
         ErrorCode::LINE_NOT_REFILLABLE            => LineStateException::class,
@@ -83,6 +84,8 @@ final class ErrorParser
         ErrorCode::IDEMPOTENCY_KEY_INVALID        => IdempotencyException::class,
         ErrorCode::IDEMPOTENCY_KEY_MISMATCH       => IdempotencyException::class,
         ErrorCode::IDEMPOTENCY_CONFLICT           => IdempotencyException::class,
+        // A payment's order_id sent again with other details: a repeat that does not match, not a refusal about money.
+        ErrorCode::ORDER_ID_REUSED                => IdempotencyException::class,
 
         ErrorCode::RATE_LIMITED                   => RateLimitException::class,
 
@@ -154,8 +157,8 @@ final class ErrorParser
         return match (true) {
             $status === 401                    => AuthenticationException::class,
             $status === 403                    => PermissionException::class,
-            $status === 404, $status === 405   => NotFoundException::class,
-            $status === 400, $status === 422   => InvalidRequestException::class,
+            $status === 404                    => NotFoundException::class,
+            $status === 400, $status === 405, $status === 422 => InvalidRequestException::class,
             $status === 429                    => RateLimitException::class,
             $status >= 500                     => ServerException::class,
             default                            => ApiException::class,
@@ -183,7 +186,7 @@ final class ErrorParser
         }
 
         if ($status >= 300 && $status < 400) {
-            return 'The API answered with a redirect (HTTP ' . $status . ') to "' . ($response->header('Location') ?? '') . '": check base_url';
+            return 'The API answered with a redirect (HTTP ' . $status . ') to "' . QueryStrings::cutFromUrl($response->header('Location') ?? '') . '": check base_url';
         }
 
         return 'The API refused the request (HTTP ' . $status . ')';

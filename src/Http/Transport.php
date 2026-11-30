@@ -20,7 +20,8 @@ interface Transport
     /**
      * @param float $timeout seconds the whole request may take
      *
-     * @throws TransportException when no answer was received
+     * @throws TransportException when no answer was received: TransportException::neverSent() when nothing can
+     *                            have left this machine, TransportException::noAnswer() otherwise
      */
     public function send(#[\SensitiveParameter] Request $request, float $timeout): Response;
 }

@@ -59,7 +59,7 @@ final class RetryPolicy
             return false;
         }
         if ($exception !== null) {
-            return $exception->isRetryable() && ($repeat === Repeat::Always || $exception->failedBeforeSending());
+            return $exception->isRetryable() && ($repeat === Repeat::Always || $exception->certainlyNotPerformed());
         }
         if ($response === null) {
             return false;
