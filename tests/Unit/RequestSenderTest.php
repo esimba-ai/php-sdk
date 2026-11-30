@@ -711,7 +711,18 @@ final class RequestSenderTest extends TestCase
 
         $this->sender(logger: $logger)->get('lines');
 
+        // One record per try: a warning for the try that failed, a debug for the one that went through.
         self::assertCount(2, $logger->lines);
+        self::assertStringStartsWith('["warning","API request refused: ', $logger->lines[0]);
+        self::assertStringStartsWith('["debug","API request",', $logger->lines[1]);
+        foreach ($logger->lines as $number => $line) {
+            $record = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($record);
+            $context = $record[2] ?? null;
+            self::assertIsArray($context);
+            self::assertSame(['method', 'path', 'attempt', 'duration_ms', 'status', 'request_id', 'error_code'], array_keys($context));
+            self::assertSame(['GET', $number + 1], [$context['method'], $context['attempt']]);
+        }
         $all = implode("\n", $logger->lines);
         self::assertStringContainsString('"request_id":"req-a"', $all);
         self::assertStringContainsString('"request_id":"req-b"', $all);

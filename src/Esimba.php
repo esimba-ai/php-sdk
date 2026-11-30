@@ -30,7 +30,7 @@ use Psr\SimpleCache\CacheInterface;
  */
 final class Esimba
 {
-    public const string VERSION = '0.1.0';
+    public const string VERSION = '1.0.0';
 
     private readonly RequestSender $sender;
 
@@ -52,7 +52,11 @@ final class Esimba
 
     /**
      * @param Transport|null       $transport how requests are sent; curl by default, Psr18Transport for your own HTTP client
-     * @param LoggerInterface|null $logger    gets one record per request: route, status, request id, time; never keys or bodies
+     * @param LoggerInterface|null $logger    gets one record per try, debug for a success and warning for anything
+     *                                        else: method, route, number of the try, status, request id, time,
+     *                                        error code and, for a failure, its message (for a refusal, the
+     *                                        server's own words); never the keys, a query string or a body as
+     *                                        a whole
      * @param CacheInterface|null  $cache     where catalogue answers (bundles, countries and the like) are kept for
      *                                        Config::$cacheTtl seconds; without it nothing is cached
      */

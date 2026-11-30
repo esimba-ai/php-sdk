@@ -1,0 +1,30 @@
+# esimba.ai PHP SDK
+
+> PHP client (PHP 8.3 or newer) for the esimba.ai partner API v2: the eSIM catalogue, the account balance, lines, orders, refunds and the check of incoming webhooks. Installed with `composer require esimba/php-sdk`.
+
+Things to know before writing code with it:
+
+- One entry point: `new Esimba(new Config($baseUrl, $apiKey, $accessToken))`, then `$esimba->bundles()`, `->account()`, `->lines()`, `->orders()`, `->refunds()`, `->sandbox()`.
+- A method returns an `ApiResponse`: the server's JSON as it came, read as an array (`$answer['sim_card']['iccid']`). There are no classes with fields.
+- A refusal is an exception: `ApiException` or a subclass by group of codes; `errorCode()` is one of `ErrorCode::*`, `requestId()` is what support asks for.
+- Orders, refills and `addPlan()` charge the account. They wait at least 90 seconds, so they belong in a queue job or a console command, not in a web request.
+- Give every call that charges a key of your own, saved before the call: `new RequestOptions(idempotencyKey: Esimba::newIdempotencyKey())`. One key for one order or one refill of one line.
+- After a failed call that charges, repeat it only when `$e->certainlyNotPerformed()` is true. False means unknown, not "failed": look at the account's lines and transactions first.
+- Webhooks are checked with `Webhooks::verify($rawBody, $signatureHeader, $webhookKey)`; the body must be passed byte for byte.
+- Tests need no network: `Esimba::fake($fakeTransport)` with answers queued on a `FakeTransport`.
+
+## Documentation
+
+- [README](README.md): settings, every method with its API call, the error classes, calls that charge, webhooks, testing
+- [Changelog](CHANGELOG.md): what each version holds
+
+## Examples
+
+- [First call](examples/balance.php): the balance, a refusal, a failure of the network
+- [Catalogue with a cache](examples/catalogue-with-cache.php)
+- [Order](examples/order-sync.php): a key of your own, "not ordered" told from "outcome unknown"
+- [Asynchronous order](examples/order-async-and-wait.php): the order and the wait for it
+- [Refill](examples/refill.php)
+- [Refund](examples/refund.php)
+- [Webhook receiver](examples/webhook-receiver.php)
+- [Testing without the network](examples/testing-without-network.php)

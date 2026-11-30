@@ -42,6 +42,11 @@ final class ErrorCode
     public const string ASYNC_ORDER_REQUIRED = 'async_order_required';
     public const string SYNC_ORDER_REQUIRED = 'sync_order_required';
     public const string ORDER_LIMIT_EXCEEDED = 'order_limit_exceeded';
+    /**
+     * Not a refusal of a request: it comes inside the result of an asynchronous order that failed,
+     * in an answer with HTTP 200. See OrderFailedException::errorCode().
+     */
+    public const string ORDER_FAILED = 'order_failed';
     public const string FIRST_TOP_UP_REQUIRED = 'first_top_up_required';
     public const string BILLING_PROTECTION_EXCEEDED = 'billing_protection_exceeded';
     public const string PAYMENT_METHOD_MISSING = 'payment_method_missing';

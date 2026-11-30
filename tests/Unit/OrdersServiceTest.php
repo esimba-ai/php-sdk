@@ -9,6 +9,7 @@ use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\InvalidRequestException;
 use Esimba\Sdk\Exception\NotFoundException;
+use Esimba\Sdk\Exception\OrderFailedException;
 use Esimba\Sdk\Exception\OrderPendingException;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Http\ErrorParser;
@@ -169,6 +170,67 @@ final class OrdersServiceTest extends TestCase
         self::assertIsArray($response['result']);
         self::assertSame([5.0, 5.0], $this->sleeper->slept);
         self::assertCount(3, $this->transport->requests());
+    }
+
+    /** The answer about an order the server has given up, as the API documentation describes it. */
+    private static function failed(): Response
+    {
+        return FakeTransport::json([
+            'ack'        => 'success',
+            'request_id' => self::REQUEST_ID,
+            'status'     => 'failed',
+            'result'     => [
+                'ack'    => 'fail',
+                'reason' => 'The order could not be completed. The amount charged for it was not returned automatically: contact support and quote request ID ' . self::REQUEST_ID . '.',
+                'code'   => 'order_failed',
+            ],
+        ]);
+    }
+
+    public function testWaitingEndsAtOnceWhenTheServerHasGivenTheOrderUp(): void
+    {
+        $this->transport->push(self::state('processing'), self::failed());
+
+        try {
+            $this->orders->waitUntilCompleted(self::REQUEST_ID, 60.0, 5.0);
+            self::fail('Expected an OrderFailedException');
+        } catch (OrderFailedException $e) {
+            self::assertSame(self::REQUEST_ID, $e->orderRequestId());
+            self::assertSame(ErrorCode::ORDER_FAILED, $e->errorCode());
+            self::assertStringContainsString('was not returned automatically', $e->reason());
+            self::assertStringContainsString($e->reason(), $e->getMessage());
+            self::assertSame('failed', $e->lastResponse()['status']);
+            // The order was charged when it was placed: never "nothing was done".
+            self::assertFalse($e->certainlyNotPerformed());
+            // One pause before the second question, and no question after the answer "failed".
+            self::assertSame([5.0], $this->sleeper->slept);
+            self::assertCount(2, $this->transport->requests());
+        }
+    }
+
+    public function testAFailedOrderWithoutAReasonStillSaysWhatToDo(): void
+    {
+        $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID, 'status' => 'failed', 'result' => null]));
+
+        try {
+            $this->orders->waitUntilCompleted(self::REQUEST_ID);
+            self::fail('Expected an OrderFailedException');
+        } catch (OrderFailedException $e) {
+            self::assertNull($e->errorCode());
+            self::assertStringContainsString('Do not place the order again', $e->reason());
+            self::assertStringContainsString(self::REQUEST_ID, $e->getMessage());
+        }
+    }
+
+    public function testStatusGivesAFailedOrderAsAnAnswerNotAsAnException(): void
+    {
+        $this->transport->push(self::failed());
+
+        $answer = $this->orders->status(self::REQUEST_ID);
+
+        self::assertSame('failed', $answer['status']);
+        self::assertIsArray($answer['result']);
+        self::assertSame('order_failed', $answer['result']['code']);
     }
 
     public function testWaitingGivesUpWithTheRequestIdAndTheLastAnswer(): void

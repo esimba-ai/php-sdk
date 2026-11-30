@@ -69,9 +69,17 @@ final class ConfigTest extends TestCase
         yield 'other scheme' => [['base_url' => 'ftp://a.test/api']];
         yield 'url with query' => [['base_url' => 'https://a.test/api/v2?x=1']];
         yield 'url not a string' => [['base_url' => null]];
+        yield 'no-break space after the url' => [['base_url' => "https://a.test/api/v2\xC2\xA0"]];
+        yield 'byte order mark in front of the url' => [['base_url' => "\xEF\xBB\xBFhttps://a.test/api/v2"]];
+        yield 'zero-width space inside the url' => [['base_url' => "https://a.test/\xE2\x80\x8Bapi/v2"]];
         yield 'empty key' => [['api_key' => '  ']];
         yield 'empty token' => [['access_token' => '']];
         yield 'line break in key' => [['api_key' => "k\r\nX-Evil: 1"]];
+        yield 'key of line breaks only' => [['api_key' => "\r\n"]];
+        yield 'null byte at the end of a token' => [['access_token' => "t\0"]];
+        yield 'byte order mark in front of a key' => [['api_key' => "\xEF\xBB\xBFk"]];
+        yield 'no-break space after a token' => [['access_token' => "t\xC2\xA0"]];
+        yield 'letters that are not latin in a key' => [['api_key' => 'κλειδί']];
         yield 'line break in user agent' => [['user_agent' => "a\nb"]];
         yield 'non-ascii user agent' => [['user_agent' => 'κατάστημα/1.0']];
         yield 'zero timeout' => [['timeout' => 0]];
@@ -88,6 +96,94 @@ final class ConfigTest extends TestCase
         yield 'retries not an integer' => [['retries' => 1.5]];
         yield 'unknown idempotency mode' => [['idempotency' => 'sometimes']];
         yield 'unknown key' => [['api_kye' => 'k']];
+    }
+
+    public function testARefusalNamesTheSettingThatIsWrong(): void
+    {
+        foreach ([
+            ['api_key', static fn (): Config => new Config('https://a.test/api/v2', "k\xC2\xA0", 't')],
+            ['access_token', static fn (): Config => new Config('https://a.test/api/v2', 'k', "\xEF\xBB\xBFt")],
+            ['api_key', static fn (): Config => new Config('https://a.test/api/v2', ' ', 't')],
+            ['access_token', static fn (): Config => new Config('https://a.test/api/v2', 'k', '')],
+            ['base_url', static fn (): Config => new Config("https://a.test/api/v2\xC2\xA0", 'k', 't')],
+        ] as [$name, $make]) {
+            try {
+                $make();
+                self::fail('Expected a ConfigException');
+            } catch (ConfigException $e) {
+                self::assertStringStartsWith($name . ' ', $e->getMessage());
+            }
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function addressesWithWhatCannotBeSeen(): iterable
+    {
+        yield 'byte order mark in front' => ["\xEF\xBB\xBFhttps://a.test/api/v2"];
+        yield 'no-break space in front' => ["\xC2\xA0https://a.test/api/v2"];
+        yield 'zero-width space after the scheme' => ["https\xE2\x80\x8B://a.test/api/v2"];
+        yield 'zero-width space inside the path' => ["https://a.test/\xE2\x80\x8Bapi/v2"];
+        yield 'no-break space at the end' => ["https://a.test/api/v2\xC2\xA0"];
+    }
+
+    #[DataProvider('addressesWithWhatCannotBeSeen')]
+    public function testAnAddressWithACharacterThatCannotBeSeenSaysSo(string $baseUrl): void
+    {
+        // Wherever the character is, the message names it: "not an absolute URL" would send the
+        // reader to look at an address that is right as far as the eye can tell.
+        $this->expectException(ConfigException::class);
+        $this->expectExceptionMessage('base_url has a character that cannot be seen');
+
+        new Config($baseUrl, 'k', 't');
+    }
+
+    public function testAHostMayBeWrittenInLettersOfItsOwn(): void
+    {
+        // Only what cannot be seen is refused in the address: these letters can.
+        self::assertSame('https://παράδειγμα.test/api/v2', (new Config('https://παράδειγμα.test/api/v2', 'k', 't'))->baseUrl);
+    }
+
+    public function testTheKeysAreTakenWithoutTheirEdgesAndUnchangedInside(): void
+    {
+        // A key read from a file ends with a line break; one copied into a setting may carry spaces.
+        $config = new Config('https://a.test/api/v2', "secret-key\n", "  secret-token\r\n");
+
+        self::assertSame(['secret-key', 'secret-token'], [$config->apiKey(), $config->accessToken()]);
+
+        // Only the edges are dropped, a tab among them; what is inside the key stays as it is.
+        $config = new Config('https://a.test/api/v2', "\tsecret key\t", 'a+b/c==');
+
+        self::assertSame(['secret key', 'a+b/c=='], [$config->apiKey(), $config->accessToken()]);
+    }
+
+    public function testAGoodKeyStaysOutOfTheStackTraceWhenTheSettingsAreRefused(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach ([
+                static fn (): Config => new Config('https://a.test/api/v2', 'secret-key', " \n"),
+                static fn (): Config => Config::fromArray(['base_url' => 'https://a.test/api/v2', 'api_key' => 'secret-key', 'access_token' => "t\0"]),
+            ] as $make) {
+                try {
+                    $make();
+                    self::fail('Expected a ConfigException');
+                } catch (ConfigException $e) {
+                    $arguments = var_export(array_map(
+                        static fn (array $frame): array => array_map(static fn (mixed $a): mixed => is_object($a) ? $a::class : $a, $frame['args'] ?? []),
+                        $e->getTrace(),
+                    ), true);
+
+                    // The marker shows that arguments were kept in the trace at all, and that the keys were hidden.
+                    self::assertStringContainsString('SensitiveParameterValue', $arguments);
+                    self::assertStringNotContainsString('secret-key', $arguments);
+                    self::assertStringNotContainsString('secret-key', $e->getMessage());
+                }
+            }
+        } finally {
+            if ($previous !== false) {
+                ini_set('zend.exception_ignore_args', $previous);
+            }
+        }
     }
 
     public function testHttpIsAcceptedForALocalHostOrWithTheFlag(): void
