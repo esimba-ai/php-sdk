@@ -4,21 +4,31 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Http;
 
-use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\TransportException;
 
 /**
  * Decides whether a failed request is sent again and how long to wait first.
  *
- * Only requests that are safe to repeat are retried: reads, and writes that carry an
- * Idempotency-Key (the server then answers a repeat with the result of the first one).
- * A write without a key is never repeated: it could be performed twice.
+ * How far a request may be repeated is told by Repeat: a read after any failure that may pass, a
+ * write only when the first try is known not to have started.
  *
  * @internal
  */
 final class RetryPolicy
 {
     private const array RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+
+    /**
+     * The only answer that says a write was turned away before it ran: the request limit, checked
+     * before the route is reached. A 503 is not here: the API itself gives none on a write, so it
+     * would come from a proxy, and a proxy may answer 503 after it has passed the request on. A
+     * 500, 502 or 504 says nothing of the kind either: the order may be placed or still running.
+     *
+     * A 409 idempotency_conflict says another request with the same key is running, and the
+     * server guards a running request for a limited time only: a chain of repeats can outlast the
+     * guard and be carried out next to the first request.
+     */
+    private const array NOT_STARTED_STATUSES = [429];
 
     /** No Retry-After is read as longer than a day: "1e999" must not become an endless wait. */
     private const float RETRY_AFTER_LIMIT = 86400.0;
@@ -41,16 +51,15 @@ final class RetryPolicy
 
     /**
      * @param int         $attempt      number of the attempt that has just failed, starting at 1
-     * @param bool        $safeToRepeat a read, or a write with an Idempotency-Key
-     * @param string|null $errorCode    the refusal code, when the server answered with one
+     * @param Repeat      $repeat       how far this request may be repeated
      */
-    public function shouldRetry(int $attempt, bool $safeToRepeat, ?Response $response, ?TransportException $exception, ?string $errorCode = null): bool
+    public function shouldRetry(int $attempt, Repeat $repeat, ?Response $response, ?TransportException $exception): bool
     {
-        if (! $safeToRepeat || $attempt > $this->maxRetries) {
+        if ($attempt > $this->maxRetries) {
             return false;
         }
         if ($exception !== null) {
-            return $exception->isRetryable();
+            return $exception->isRetryable() && ($repeat === Repeat::Always || $exception->failedBeforeSending());
         }
         if ($response === null) {
             return false;
@@ -62,12 +71,7 @@ final class RetryPolicy
             return false;
         }
 
-        // The first request with this key is still running: its result will be there on a repeat.
-        if ($errorCode === ErrorCode::IDEMPOTENCY_CONFLICT) {
-            return true;
-        }
-
-        return in_array($response->status, self::RETRYABLE_STATUSES, true);
+        return in_array($response->status, $repeat === Repeat::Always ? self::RETRYABLE_STATUSES : self::NOT_STARTED_STATUSES, true);
     }
 
     /**

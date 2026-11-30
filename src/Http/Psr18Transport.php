@@ -16,6 +16,16 @@ use Psr\Http\Message\StreamFactoryInterface;
  * PSR-18 has no per-request timeout, so the SDK's timeout is not applied here:
  * set it on the client you pass in. Turn redirects off in that client too: the keys travel in
  * request headers and must not follow a redirect to another host.
+ *
+ * Give the client at least 90 seconds: that is how long the SDK waits for an order or a refill.
+ * PSR-18 does not tell a connection that was never made from one that broke half-way, so the SDK
+ * itself never sends an order again after a network failure through this transport.
+ *
+ * Your client may, though. One built on libcurl sends a write again by itself when a connection
+ * kept from an earlier request dies without an answer, and the order is placed twice while you
+ * see one failure. Guzzle 7 does so; it stops with the client option
+ * `'curl' => [CURLOPT_FRESH_CONNECT => true]`. Set the like in your client, or leave orders and
+ * refills to the default CurlTransport, which gives every write a connection of its own.
  */
 final class Psr18Transport implements Transport
 {

@@ -116,6 +116,8 @@ final class CurlTransportTest extends TestCase
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
             self::assertTrue($e->isRetryable());
+            // The request was sent and nobody knows what the server did with it.
+            self::assertFalse($e->failedBeforeSending());
             self::assertLessThan(2.5, microtime(true) - $started);
             self::assertStringNotContainsString('secret', $e->getMessage());
         }
@@ -124,10 +126,12 @@ final class CurlTransportTest extends TestCase
     public function testNoServerIsAFailureThatMayBeRepeated(): void
     {
         try {
-            (new CurlTransport())->send(new Request('GET', 'http://127.0.0.1:1/'), 2.0);
+            // Long enough for the refusal itself to arrive: on Windows it takes about two seconds.
+            (new CurlTransport())->send(new Request('GET', 'http://127.0.0.1:1/'), 10.0);
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
             self::assertTrue($e->isRetryable());
+            self::assertTrue($e->failedBeforeSending());
         }
     }
 

@@ -8,8 +8,8 @@ use Esimba\Sdk\Exception\TransportException;
 
 /**
  * The default transport: plain curl, no other dependencies. One object keeps one connection open
- * and reuses it for the next request, so a series of calls does not pay for a new TLS handshake
- * each time.
+ * and reuses it for the next read, so a series of calls does not pay for a new TLS handshake
+ * each time. A write always gets a connection of its own.
  */
 final class CurlTransport implements Transport
 {
@@ -22,6 +22,19 @@ final class CurlTransport implements Transport
         CURLE_RECV_ERROR,
         CURLE_GOT_NOTHING,
         CURLE_PARTIAL_FILE,
+    ];
+
+    /**
+     * Failures that by their nature come before a byte of the request is sent. A timeout is not
+     * among them even when it struck while connecting: curl reports it the same as a timeout of a
+     * request already sent, and what it says about the bytes sent differs between its versions.
+     * A proxy whose name does not resolve is here but not among the failures worth repeating: a
+     * wrong setting does not pass by itself.
+     */
+    private const array ERRORS_BEFORE_SENDING = [
+        CURLE_COULDNT_RESOLVE_PROXY,
+        CURLE_COULDNT_RESOLVE_HOST,
+        CURLE_COULDNT_CONNECT,
     ];
 
     private const float CONNECT_TIMEOUT = 10.0;
@@ -83,6 +96,11 @@ final class CurlTransport implements Transport
         if ($request->body !== null) {
             curl_setopt($handle, CURLOPT_POSTFIELDS, $request->body);
         }
+        if ($request->method !== 'GET') {
+            // When a kept connection dies without an answer, curl sends the request again on a new
+            // one by itself, and nothing above the transport learns of it: an order placed twice.
+            curl_setopt($handle, CURLOPT_FRESH_CONNECT, true);
+        }
 
         $body = curl_exec($handle);
         $errno = curl_errno($handle);
@@ -93,6 +111,8 @@ final class CurlTransport implements Transport
             throw new TransportException(
                 sprintf('%s %s failed: %s', $request->method, self::withoutQuery($request->url), $error !== '' ? $error : 'curl error ' . $errno),
                 in_array($errno, self::RETRYABLE_ERRORS, true),
+                null,
+                in_array($errno, self::ERRORS_BEFORE_SENDING, true),
             );
         }
 

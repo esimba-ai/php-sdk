@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Services;
 
-use Esimba\Sdk\Exception\ApiException;
-use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
 use Esimba\Sdk\Http\RequestSender;
 use Esimba\Sdk\RequestOptions;
@@ -17,8 +15,6 @@ use Esimba\Sdk\SortOrder;
  */
 final class AccountService
 {
-    private const int MAX_PER_PAGE = 1000;
-
     /**
      * @internal use Esimba::account()
      */
@@ -53,8 +49,6 @@ final class AccountService
         ?string $commonFilter = null,
         ?RequestOptions $options = null,
     ): ApiResponse {
-        self::assertPaging($page, $perPage, $sortField, $commonFilter);
-
         return $this->sender->get('transactions', self::query($page, $perPage, $sortField, $sortOrder, $commonFilter), $options);
     }
 
@@ -85,54 +79,15 @@ final class AccountService
         ?RequestOptions $options = null,
     ): \Generator {
         // Checked here, not inside the generator: a wrong argument fails at the call, not at the first loop turn.
-        self::assertPaging($startPage, $perPage, $sortField, $commonFilter);
+        Arguments::page($startPage, 'startPage');
+        self::query($startPage, $perPage, $sortField, $sortOrder, $commonFilter);
 
-        return $this->pages($startPage, $perPage, $sortField, $sortOrder, $commonFilter, $options);
-    }
-
-    /**
-     * @return \Generator<int, array<array-key, mixed>>
-     */
-    private function pages(int $startPage, int $perPage, ?string $sortField, ?SortOrder $sortOrder, ?string $commonFilter, ?RequestOptions $options): \Generator
-    {
-        $number = 0;
-        for ($page = $startPage; ; $page++) {
-            $response = $this->sender->get('transactions', self::query($page, $perPage, $sortField, $sortOrder, $commonFilter), $options);
-
-            $paginator = $response['transactions'];
-            $records = is_array($paginator) ? ($paginator['data'] ?? null) : null;
-            if (! is_array($paginator) || ! is_array($records)) {
-                throw self::unexpected($response);
-            }
-
-            foreach ($records as $record) {
-                if (! is_array($record)) {
-                    throw self::unexpected($response);
-                }
-                yield $number++ => $record;
-            }
-
-            $lastPage = $paginator['last_page'] ?? null;
-            if ($records === [] || ! is_int($lastPage) || $page >= $lastPage) {
-                return;
-            }
-        }
-    }
-
-    private static function assertPaging(int $page, int $perPage, ?string $sortField, ?string $commonFilter): void
-    {
-        if ($page < 1) {
-            throw new InvalidArgumentException('page must be 1 or more');
-        }
-        if ($perPage < 1 || $perPage > self::MAX_PER_PAGE) {
-            throw new InvalidArgumentException('perPage must be between 1 and ' . self::MAX_PER_PAGE);
-        }
-        if ($sortField !== null && trim($sortField) === '') {
-            throw new InvalidArgumentException('sortField must not be empty');
-        }
-        if ($commonFilter !== null && trim($commonFilter) === '') {
-            throw new InvalidArgumentException('commonFilter must not be empty');
-        }
+        return RecordPages::walk(
+            $startPage,
+            fn (int $page): ApiResponse => $this->sender->get('transactions', self::query($page, $perPage, $sortField, $sortOrder, $commonFilter), $options),
+            'transactions',
+            'data',
+        );
     }
 
     /**
@@ -140,29 +95,12 @@ final class AccountService
      */
     private static function query(int $page, int $perPage, ?string $sortField, ?SortOrder $sortOrder, ?string $commonFilter): array
     {
-        $query = ['page' => $page, 'per_page' => $perPage];
-        if ($sortField !== null) {
-            $query['sort_field'] = $sortField;
-        }
-        if ($sortOrder !== null) {
-            $query['sort_order'] = $sortOrder->value;
-        }
+        $query = Arguments::sortedPage($page, $perPage, $sortField, $sortOrder);
+        Arguments::notBlank($commonFilter, 'commonFilter');
         if ($commonFilter !== null) {
             $query['common_filter'] = $commonFilter;
         }
 
         return $query;
-    }
-
-    private static function unexpected(ApiResponse $response): ApiException
-    {
-        return new ApiException(
-            'The API answered the transactions request without a page of records',
-            null,
-            $response->httpStatus(),
-            $response->requestId(),
-            [],
-            (string) json_encode($response->toArray()),
-        );
     }
 }

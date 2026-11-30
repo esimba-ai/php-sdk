@@ -22,6 +22,15 @@ use Psr\Log\LoggerInterface;
  */
 final class RequestSender
 {
+    /**
+     * Calls that charge the account (orders, refills) get at least this long: the server may be
+     * waiting for a card payment, and giving up early leaves the caller not knowing whether it went through.
+     */
+    private const float CHARGING_CALL_MIN_TIMEOUT = 90.0;
+
+    /** A request cut to fit the time its caller allowed still gets this long. */
+    private const float SHORTEST_TIMEOUT = 1.0;
+
     public function __construct(
         private readonly Config $config,
         private readonly Transport $transport,
@@ -34,17 +43,20 @@ final class RequestSender
 
     /**
      * @param array<string, mixed> $query
+     * @param float|null           $within seconds the whole call may take, its retries and their pauses included;
+     *                                     null for no limit beyond the timeout of each try
      *
      * @throws EsimbaException
      */
-    public function get(string $path, array $query = [], ?RequestOptions $options = null): ApiResponse
+    public function get(string $path, array $query = [], ?RequestOptions $options = null, ?float $within = null): ApiResponse
     {
-        return $this->send('GET', $path, $query, null, $options, false);
+        return $this->send('GET', $path, $query, null, $options, false, $within);
     }
 
     /**
      * @param array<string, mixed> $body
-     * @param bool                 $acceptsIdempotencyKey the route accepts an Idempotency-Key (orders, refills)
+     * @param bool                 $acceptsIdempotencyKey the route accepts an Idempotency-Key (orders, refills): the call
+     *                                                    gets a key and a longer timeout
      *
      * @throws EsimbaException
      */
@@ -78,15 +90,18 @@ final class RequestSender
      * @param array<string, mixed>      $query
      * @param array<string, mixed>|null $body
      */
-    private function send(string $method, string $path, array $query, ?array $body, ?RequestOptions $options, bool $acceptsIdempotencyKey): ApiResponse
+    private function send(string $method, string $path, array $query, ?array $body, ?RequestOptions $options, bool $acceptsIdempotencyKey, ?float $within = null): ApiResponse
     {
         $options ??= new RequestOptions();
         $idempotencyKey = $this->idempotencyKeyFor($options, $acceptsIdempotencyKey);
 
         // Built once: a repeat must carry the same Idempotency-Key and the same body.
         $request = $this->build($method, $path, $query, $body, $options, $idempotencyKey);
-        $timeout = $options->timeout ?? $this->config->timeout;
-        $safeToRepeat = $method === 'GET' || $idempotencyKey !== null;
+        $timeout = $options->timeout
+            ?? ($acceptsIdempotencyKey ? max($this->config->timeout, self::CHARGING_CALL_MIN_TIMEOUT) : $this->config->timeout);
+        // A write may be sent again only when the first try is known not to have started; a key does not change that.
+        $repeat = $method === 'GET' ? Repeat::Always : Repeat::IfNotStarted;
+        $deadline = $within !== null ? microtime(true) + $within : null;
 
         for ($attempt = 1; ; $attempt++) {
             $started = microtime(true);
@@ -96,7 +111,10 @@ final class RequestSender
             $decoded = null;
 
             try {
-                $response = $this->transport->send($request, $timeout);
+                $response = $this->transport->send(
+                    $request,
+                    $deadline === null ? $timeout : max(self::SHORTEST_TIMEOUT, min($timeout, $deadline - microtime(true))),
+                );
                 // Numbers too big for an integer (an ICCID has 19-20 digits) stay exact as strings.
                 // An empty body is an answer only with 204; an empty 200 is a proxy's doing, not the API's.
                 $decoded = $response->body === '' && $response->status === 204
@@ -124,11 +142,19 @@ final class RequestSender
                 return new ApiResponse($decoded, $response->status, $response->headers);
             }
 
-            if (! $this->retryPolicy->shouldRetry($attempt, $safeToRepeat, $response, $failure, $refusal?->errorCode())) {
-                throw $failure ?? $refusal ?? new TransportException('The request failed for an unknown reason');
+            if (! $this->retryPolicy->shouldRetry($attempt, $repeat, $response, $failure)) {
+                throw ($failure ?? $refusal ?? new TransportException('The request failed for an unknown reason'))
+                    ->withIdempotencyKey($idempotencyKey);
             }
 
-            $this->sleeper->sleep($this->retryPolicy->delay($attempt, $response));
+            $delay = $this->retryPolicy->delay($attempt, $response);
+            if ($deadline !== null && microtime(true) + $delay >= $deadline) {
+                // No time left for another try within what the caller allowed.
+                throw ($failure ?? $refusal ?? new TransportException('The request failed for an unknown reason'))
+                    ->withIdempotencyKey($idempotencyKey);
+            }
+
+            $this->sleeper->sleep($delay);
         }
     }
 
