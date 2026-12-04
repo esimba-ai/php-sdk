@@ -11,3 +11,4 @@
 # Notes for those who change the SDK: kept in the repository, left out of the package.
 /AGENTS.md      export-ignore
 /CLAUDE.md      export-ignore
+/CONTRIBUTING.md export-ignore

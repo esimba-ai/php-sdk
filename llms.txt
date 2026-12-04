@@ -1,30 +1,31 @@
 # esimba.ai PHP SDK
 
-> PHP client (PHP 8.3 or newer) for the esimba.ai partner API v2: the eSIM catalogue, the account balance, lines, orders, refunds and the check of incoming webhooks. Installed with `composer require esimba/php-sdk`.
+> PHP client (PHP 8.3 or newer) for the esimba.ai Partner API v2: the eSIM catalogue, the account balance, lines, orders, refunds and webhook verification. Install it with `composer require esimba/php-sdk`.
 
 Things to know before writing code with it:
 
 - One entry point: `new Esimba(new Config($baseUrl, $apiKey, $accessToken))`, then `$esimba->bundles()`, `->account()`, `->lines()`, `->orders()`, `->refunds()`, `->sandbox()`.
-- A method returns an `ApiResponse`: the server's JSON as it came, read as an array (`$answer['sim_card']['iccid']`). There are no classes with fields.
-- A refusal is an exception: `ApiException` or a subclass by group of codes; `errorCode()` is one of `ErrorCode::*`, `requestId()` is what support asks for.
-- Orders, refills and `addPlan()` charge the account. They wait at least 90 seconds, so they belong in a queue job or a console command, not in a web request.
-- Give every call that charges a key of your own, saved before the call: `new RequestOptions(idempotencyKey: Esimba::newIdempotencyKey())`. One key for one order or one refill of one line.
-- After a failed call that charges, repeat it only when `$e->certainlyNotPerformed()` is true. False means unknown, not "failed": look at the account's lines and transactions first.
-- Webhooks are checked with `Webhooks::verify($rawBody, $signatureHeader, $webhookKey)`; the body must be passed byte for byte.
-- Tests need no network: `Esimba::fake($fakeTransport)` with answers queued on a `FakeTransport`.
+- A method returns an `ApiResponse`: the server's JSON as received, read like an array (`$answer['sim_card']['iccid']`). There are no classes with fields. `lines()->iterate()` and `account()->iterateTransactions()` are generators that yield the records one by one. Reading a field that is not in the response returns null and triggers a warning: use `??` for a field the server may omit.
+- An API error is an exception: `ApiException` or a subclass per group of error codes. `errorCode()` is one of `ErrorCode::*`, and `requestId()` is what support asks for.
+- Orders, refills and `addPlan()` charge the account. They wait at least 90 seconds, so run them from a queue job or a console command, not inside a web request.
+- Give every request that charges the account your own idempotency key, saved before the request: `new RequestOptions(idempotencyKey: Esimba::newIdempotencyKey())`. Use one key for one order or one refill of one line: the SDK rejects a key it has already sent with a different request.
+- After a failed request that charges the account, send it again only when `$e->certainlyNotPerformed()` is true. False means unknown, not "failed": check the account's lines and transactions first.
+- Verify webhooks with `Webhooks::verify($rawBody, $signatureHeader, $webhookKey)`. Pass the raw body, byte for byte. An event can arrive more than once: process it once, using `$event->id` stored with a unique index in the same transaction as your own changes (see the webhook handler example).
+- Tests need no network: `Esimba::fake($fakeTransport)` with responses queued on a `FakeTransport`.
 
 ## Documentation
 
-- [README](README.md): settings, every method with its API call, the error classes, calls that charge, webhooks, testing
-- [Changelog](CHANGELOG.md): what each version holds
+- [README](README.md): configuration, every method with its API call, the error classes, requests that charge the account, webhooks, testing
+- [Changelog](CHANGELOG.md): what each version contains
 
 ## Examples
 
-- [First call](examples/balance.php): the balance, a refusal, a failure of the network
+- [First request](examples/balance.php): the balance, an API error, a network failure
+- [First line](examples/first-line.php): a bundle from the catalogue, the order, the install code, the remaining data
 - [Catalogue with a cache](examples/catalogue-with-cache.php)
-- [Order](examples/order-sync.php): a key of your own, "not ordered" told from "outcome unknown"
-- [Asynchronous order](examples/order-async-and-wait.php): the order and the wait for it
+- [Order](examples/order-sync.php): your own idempotency key, and telling "not ordered" from "outcome unknown"
+- [Asynchronous order](examples/order-async-and-wait.php): the order and waiting for it to complete
 - [Refill](examples/refill.php)
 - [Refund](examples/refund.php)
-- [Webhook receiver](examples/webhook-receiver.php)
+- [Webhook handler](examples/webhook-receiver.php)
 - [Testing without the network](examples/testing-without-network.php)

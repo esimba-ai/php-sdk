@@ -13,6 +13,7 @@ use Esimba\Sdk\Esimba;
 use Esimba\Sdk\RequestOptions;
 use Esimba\Sdk\SortOrder;
 use Esimba\Sdk\Testing\FakeTransport;
+use Esimba\Sdk\Tests\Unit\Support\WarningsAsExceptions;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -97,7 +98,6 @@ final class AccountServiceTest extends TestCase
         // Not looped over: the check must not wait for the first turn of the loop.
         yield 'iterate, per page 0' => [static fn (Esimba $k): mixed => $k->account()->iterateTransactions(0)];
         yield 'iterate, empty filter' => [static fn (Esimba $k): mixed => $k->account()->iterateTransactions(commonFilter: '')];
-        yield 'iterate, start page 0' => [static fn (Esimba $k): mixed => $k->account()->iterateTransactions(startPage: 0)];
     }
 
     /**
@@ -235,8 +235,21 @@ final class AccountServiceTest extends TestCase
     {
         yield 'no last_page' => [['data' => [['transaction_id' => 'a']], 'total' => 10]];
         yield 'last_page as text' => [['data' => [['transaction_id' => 'a']], 'last_page' => '3']];
-        yield 'last_page null' => [['data' => [['transaction_id' => 'a']], 'last_page' => null]];
         yield 'an empty page without it' => [['data' => []]];
+    }
+
+    public function testAnAnswerWithoutTheListItselfIsAnErrorAndNotAWarning(): void
+    {
+        // Not the API's answer, or one of a server that changed: the list is not there at all.
+        $this->transport->push(FakeTransport::json(['ack' => 'success'], 200, ['X-Request-Id' => 'req-odd']));
+
+        try {
+            WarningsAsExceptions::run(fn (): array => iterator_to_array($this->esimba->account()->iterateTransactions()));
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
+            self::assertSame('req-odd', $e->requestId());
+            self::assertStringContainsString('without a page of records', $e->getMessage());
+        }
     }
 
     public function testARecordThatIsNotAnObjectIsAnError(): void

@@ -10,6 +10,10 @@ namespace Esimba\Sdk\Exception;
  * It is made in one of two ways, by what is known about the request. A Transport of your own
  * makes it the same way: neverSent() only when nothing can have left this machine, noAnswer() for
  * everything else. An exception of another kind thrown by a Transport is taken for noAnswer().
+ *
+ * The cause given to either of them is kept as text (TransportCause): what an HTTP client throws
+ * holds the request it failed on, with the API keys in its headers, and would be printed with the
+ * failure. Only another TransportException stays as it is, since its own cause is text already.
  */
 final class TransportException extends EsimbaException
 {
@@ -28,9 +32,9 @@ final class TransportException extends EsimbaException
      *
      * @param bool $retryable another try may pass; false for a failure that would repeat itself
      */
-    public static function neverSent(string $message, bool $retryable = true, ?\Throwable $previous = null): self
+    public static function neverSent(string $message, bool $retryable = true, #[\SensitiveParameter] ?\Throwable $previous = null): self
     {
-        return new self($message, $retryable, true, $previous);
+        return new self($message, $retryable, true, self::kept($previous));
     }
 
     /**
@@ -39,9 +43,23 @@ final class TransportException extends EsimbaException
      *
      * @param bool $retryable another try may pass (a timeout); false for the rest (a bad certificate)
      */
-    public static function noAnswer(string $message, bool $retryable = false, ?\Throwable $previous = null): self
+    public static function noAnswer(string $message, bool $retryable = false, #[\SensitiveParameter] ?\Throwable $previous = null): self
     {
-        return new self($message, $retryable, false, $previous);
+        return new self($message, $retryable, false, self::kept($previous));
+    }
+
+    /**
+     * What stays as the previous exception. Only the two classes whose own cause is text already
+     * stay as they are; anything else becomes text, an exception of another class of the SDK
+     * included: it may have what an HTTP client threw further down its chain.
+     * The cause is a sensitive parameter here and in the two calls above because those calls are
+     * in the stack trace of the exception they make.
+     */
+    private static function kept(#[\SensitiveParameter] ?\Throwable $previous): ?\Throwable
+    {
+        return $previous === null || $previous instanceof self || $previous instanceof TransportCause
+            ? $previous
+            : TransportCause::of($previous);
     }
 
     public function certainlyNotPerformed(): bool

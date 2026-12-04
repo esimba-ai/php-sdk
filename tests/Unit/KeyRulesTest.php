@@ -81,6 +81,8 @@ final class KeyRulesTest extends TestCase
         self::assertSame([$key, $key], [$config->apiKey(), $config->accessToken()]);
         // Signed with the key without its edges, as the server would sign.
         self::assertSame(EventType::BUNDLE_ADDED, Webhooks::verify(self::BODY, self::sign($key), $given, null)->type);
+        // One of two keys, as while a key is being changed: its edges are dropped there as well.
+        self::assertSame(EventType::BUNDLE_ADDED, Webhooks::verify(self::BODY, self::sign($key), ['another-key', $given], null)->type);
     }
 
     private static function sign(string $key): string

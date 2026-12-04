@@ -1,0 +1,8 @@
+version: 2
+
+updates:
+  # The actions of the workflow are pinned by their commit, which nothing else would ever move.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

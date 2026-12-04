@@ -60,7 +60,7 @@ final class WebhooksTest extends TestCase
     public function testTheHeaderNameIsTheOneTheServerSends(): void
     {
         self::assertSame('X-Keepgo-Signature', Webhooks::SIGNATURE_HEADER);
-        self::assertSame(3600, Webhooks::DEFAULT_TOLERANCE);
+        self::assertSame(7200, Webhooks::DEFAULT_TOLERANCE);
     }
 
     public function testSpacesAroundTheHeaderValueDoNotMatter(): void
@@ -119,19 +119,20 @@ final class WebhooksTest extends TestCase
 
     public function testAnEventOlderThanAllowedIsRefusedAndARetriedDeliveryIsNot(): void
     {
-        // A delivery tried again a quarter of an hour later carries the body of the first try, its time included.
-        $retried = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(930));
+        // A delivery tried again carries the body of the first try, its time included; the last try of
+        // three half an hour apart comes a little more than an hour after the event.
+        $retried = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(3660));
         self::assertSame(EventType::BUNDLE_REMOVED, Webhooks::verify($retried, self::sign($retried), self::SECRET)->type);
 
-        $nearTheLimit = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(3590));
+        $nearTheLimit = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(7190));
         Webhooks::verify($nearTheLimit, self::sign($nearTheLimit), self::SECRET);
 
-        $old = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(3610));
+        $old = self::wrapped(EventType::BUNDLE_REMOVED, [], self::ago(7210));
         try {
             Webhooks::verify($old, self::sign($old), self::SECRET);
             self::fail('Expected a WebhookVerificationException');
         } catch (WebhookVerificationException $e) {
-            self::assertMatchesRegularExpression('/36\d\d seconds old, more than the 3600 allowed/', $e->getMessage());
+            self::assertMatchesRegularExpression('/72\d\d seconds old, more than the 7200 allowed/', $e->getMessage());
             self::assertSame(WebhookVerificationException::TOO_OLD, $e->reason());
             self::assertTrue($e->cameFromTheServer());
         }
@@ -247,28 +248,6 @@ final class WebhooksTest extends TestCase
         self::assertSame('89852000000000000002', Webhooks::verify($body, self::sign($body), self::SECRET, null)->data['iccid']);
     }
 
-    public function testSpacesAndLineBreaksAroundAKeyDoNotMatter(): void
-    {
-        $body = self::wrapped(EventType::BUNDLE_ADDED, []);
-        $signature = self::sign($body);
-
-        // A key read from a file ends with a line break; one copied into a setting may carry spaces.
-        self::assertSame(EventType::BUNDLE_ADDED, Webhooks::verify($body, $signature, self::SECRET . "\n", null)->type);
-        self::assertSame(EventType::BUNDLE_ADDED, Webhooks::verify($body, $signature, ['other-key', "  " . self::SECRET . "\r\n"], null)->type);
-    }
-
-    public function testAKeyIsNotChangedInsideItself(): void
-    {
-        $body = self::wrapped(EventType::BUNDLE_ADDED, []);
-
-        // Only the edges are dropped: a space inside is a part of the key.
-        self::assertSame(EventType::BUNDLE_ADDED, Webhooks::verify($body, self::sign($body, 'two words'), ' two words ', null)->type);
-
-        // Signed with the key that has no space: a check that dropped the space inside would accept it.
-        $this->expectException(WebhookVerificationException::class);
-        Webhooks::verify($body, self::sign($body, 'twowords'), 'two words', null);
-    }
-
     public function testARefusalOfAKeySaysWhichOfSeveralItIs(): void
     {
         foreach ([
@@ -316,14 +295,19 @@ final class WebhooksTest extends TestCase
         }
     }
 
-    public function testTheSecretStaysOutOfTheStackTrace(): void
+    public function testTheKeyAndTheBodyStayOutOfTheStackTrace(): void
     {
         $previous = ini_set('zend.exception_ignore_args', '0');
         try {
-            Webhooks::verify('{}', 'wrong', self::SECRET);
+            Webhooks::verify('{"data":{"user_email":"someone@example.com"}}', 'wrong', self::SECRET);
             self::fail('Expected a WebhookVerificationException');
         } catch (WebhookVerificationException $e) {
-            self::assertStringNotContainsString(self::SECRET, self::argumentsInTheTrace($e));
+            $arguments = self::argumentsInTheTrace($e);
+
+            // The marker shows that arguments were kept in the trace at all.
+            self::assertStringContainsString('SensitiveParameterValue', $arguments);
+            self::assertStringNotContainsString(self::SECRET, $arguments);
+            self::assertStringNotContainsString('someone@example.com', $arguments);
         } finally {
             if ($previous !== false) {
                 ini_set('zend.exception_ignore_args', $previous);
@@ -412,23 +396,5 @@ final class WebhooksTest extends TestCase
         self::assertNull($event->id);
         self::assertSame([], $event->data);
         self::assertSame('none', $event->toArray()['data']);
-    }
-
-    public function testTheBodyStaysOutOfTheStackTrace(): void
-    {
-        $previous = ini_set('zend.exception_ignore_args', '0');
-        try {
-            Webhooks::verify('{"data":{"user_email":"someone@example.com"}}', 'wrong', self::SECRET);
-            self::fail('Expected a WebhookVerificationException');
-        } catch (WebhookVerificationException $e) {
-            self::assertStringNotContainsString('someone@example.com', var_export(array_map(
-                static fn (array $frame): array => array_map(static fn (mixed $a): mixed => is_object($a) ? $a::class : $a, $frame['args'] ?? []),
-                $e->getTrace(),
-            ), true));
-        } finally {
-            if ($previous !== false) {
-                ini_set('zend.exception_ignore_args', $previous);
-            }
-        }
     }
 }

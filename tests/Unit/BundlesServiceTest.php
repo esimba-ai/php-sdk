@@ -274,6 +274,8 @@ final class BundlesServiceTest extends TestCase
         $response = $this->esimba()->bundles()->get(9);
 
         self::assertSame(204, $response->httpStatus());
-        self::assertNull($response['bundle']);
+        self::assertSame([], $response->toArray());
+        // Asked about, not read: reading a field that is not there warns.
+        self::assertFalse(isset($response['bundle']));
     }
 }

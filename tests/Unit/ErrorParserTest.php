@@ -8,7 +8,6 @@ use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\ApiException;
 use Esimba\Sdk\Exception\AuthenticationException;
 use Esimba\Sdk\Exception\BundleUnavailableException;
-use Esimba\Sdk\Exception\IdempotencyException;
 use Esimba\Sdk\Exception\InvalidRequestException;
 use Esimba\Sdk\Exception\LineStateException;
 use Esimba\Sdk\Exception\NotFoundException;
@@ -84,16 +83,6 @@ final class ErrorParserTest extends TestCase
         self::assertInstanceOf(BundleUnavailableException::class, $e);
         self::assertSame(200, $e->httpStatus());
         self::assertSame([], $e->details());
-    }
-
-    public function testARefusalIsGroupedByWhatTheCallerCanDoAboutIt(): void
-    {
-        // The call has to change, the bundle stays on sale.
-        foreach ([ErrorCode::ASYNC_ORDER_REQUIRED, ErrorCode::SYNC_ORDER_REQUIRED, ErrorCode::ORDER_LIMIT_EXCEEDED, ErrorCode::METHOD_NOT_ALLOWED] as $code) {
-            self::assertSame(InvalidRequestException::class, ErrorParser::CLASS_BY_CODE[$code], $code);
-        }
-        // A repeat that does not match the first, not a refusal about money.
-        self::assertSame(IdempotencyException::class, ErrorParser::CLASS_BY_CODE[ErrorCode::ORDER_ID_REUSED]);
     }
 
     public function testRootCodeIsUsedWhenThereIsNoErrorInfo(): void

@@ -30,10 +30,11 @@ final class Webhooks
     public const string SIGNATURE_HEADER = 'X-Keepgo-Signature';
 
     /**
-     * How old an event may be, in seconds. A delivery that failed is tried again with the same
-     * body, time included, a quarter of an hour later, so the limit leaves room for that.
+     * How old an event may be, in seconds. A delivery that failed may be sent again with the body
+     * of the first try, its time included, and the last try may come more than an hour after the
+     * event: the limit leaves room for that.
      */
-    public const int DEFAULT_TOLERANCE = 3600;
+    public const int DEFAULT_TOLERANCE = 7200;
 
     /** What the server would call the payment event if it spelled it the usual way. */
     private const string STRIPE_PAYMENT_USUAL_SPELLING = 'stripe.paymentIntent.succeeded';

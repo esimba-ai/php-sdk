@@ -6,9 +6,6 @@ declare(strict_types=1);
 $uri = $_SERVER['REQUEST_URI'] ?? '/';
 $path = parse_url(is_string($uri) ? $uri : '/', PHP_URL_PATH);
 
-if ($path === '/slow') {
-    sleep(3);
-}
 if ($path === '/gzip') {
     header('Content-Type: application/json');
     header('Content-Encoding: gzip');

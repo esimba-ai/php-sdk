@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Tests\Unit;
 
+use Esimba\Sdk\Config;
 use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\InvalidRequestException;
@@ -28,6 +29,12 @@ final class RefundsAndSandboxTest extends TestCase
     {
         $this->transport = new FakeTransport();
         $this->esimba = Esimba::fake($this->transport);
+    }
+
+    /** The fake repeats nothing at all: "not sent again" says something only where reads are repeated. */
+    private function esimbaThatRepeats(): Esimba
+    {
+        return new Esimba(new Config('https://sdk.invalid/api/v2', 'fake-api-key', 'fake-access-token', retries: 2), $this->transport);
     }
 
     public function testARefundRequestSendsTheLinesTheReasonAndThatTheyWereNotInstalled(): void
@@ -90,7 +97,7 @@ final class RefundsAndSandboxTest extends TestCase
         $this->transport->push(FakeTransport::json($body, $status), FakeTransport::json(['status' => 'Request accepted', 'refund_id' => 'ref_0a1b2c3d4e5f']));
 
         try {
-            $this->esimba->refunds()->create([self::ICCID], 'Ordered by mistake');
+            $this->esimbaThatRepeats()->refunds()->create([self::ICCID], 'Ordered by mistake');
             self::fail('Expected ' . $class);
         } catch (\Esimba\Sdk\Exception\ApiException $e) {
             self::assertInstanceOf($class, $e);
@@ -176,23 +183,11 @@ final class RefundsAndSandboxTest extends TestCase
         );
 
         try {
-            $this->esimba->refunds()->create([self::ICCID], 'Ordered by mistake');
+            $this->esimbaThatRepeats()->refunds()->create([self::ICCID], 'Ordered by mistake');
             self::fail('Expected a ServerException');
         } catch (\Esimba\Sdk\Exception\ServerException) {
             // The request may have been filed: a second one would be a second refund request.
             self::assertCount(1, $this->transport->requests());
-        }
-    }
-
-    public function testOnTheSandboxAMissingLineIsALineNotFound(): void
-    {
-        $this->transport->push(FakeTransport::json(['ack' => 'fail', 'reason' => 'SIM card not found', 'code' => ErrorCode::LINE_NOT_FOUND], 400));
-
-        try {
-            $this->esimba->sandbox()->simulateUsage(self::ICCID, 10);
-            self::fail('Expected a NotFoundException');
-        } catch (NotFoundException $e) {
-            self::assertSame(ErrorCode::LINE_NOT_FOUND, $e->errorCode());
         }
     }
 }

@@ -110,33 +110,63 @@ final class CurlTransportTest extends TestCase
 
     public function testTimeoutIsAFailureThatMayBeRepeated(): void
     {
-        $started = microtime(true);
-        try {
-            (new CurlTransport())->send(new Request('GET', self::$base . '/slow?token=secret'), 0.5);
-            self::fail('Expected a TransportException');
-        } catch (TransportException $e) {
-            self::assertTrue($e->isRetryable());
-            // The request was sent and nobody knows what the server did with it.
-            self::assertFalse($e->certainlyNotPerformed());
-            self::assertLessThan(2.5, microtime(true) - $started);
-            self::assertStringNotContainsString('secret', $e->getMessage());
-        }
+        // A listener of its own that takes the connection, says what it was sent and never answers.
+        // It closes after three seconds, so a transport that lost its time limit fails here by the
+        // clock instead of waiting for ever.
+        $errors = (string) tempnam(sys_get_temp_dir(), 'sdk');
+        $listener = proc_open(
+            [PHP_BINARY, __DIR__ . '/fixtures/silent_server.php'],
+            [['pipe', 'r'], ['pipe', 'w'], ['file', $errors, 'w']],
+            $pipes,
+        );
+        self::assertIsResource($listener);
 
-        // The built-in server answers one request at a time and is still asleep on the slow one.
-        // Wait for it here, so that the next test does not spend its own time limit on that.
-        self::assertSame(200, (new CurlTransport())->send(new Request('GET', self::$base . '/echo'), 10.0)->status);
+        try {
+            $port = (int) fgets($pipes[1]);
+            self::assertGreaterThan(0, $port, 'The silent listener did not start: ' . (string) file_get_contents($errors));
+
+            $started = microtime(true);
+            try {
+                (new CurlTransport())->send(new Request('GET', 'http://127.0.0.1:' . $port . '/lines?token=secret'), 0.3);
+                self::fail('Expected a TransportException');
+            } catch (TransportException $e) {
+                self::assertTrue($e->isRetryable());
+                // The request was sent and nobody knows what the server did with it.
+                self::assertFalse($e->certainlyNotPerformed());
+                self::assertLessThan(2.5, microtime(true) - $started, 'The time limit of the request was not kept');
+                self::assertStringNotContainsString('secret', $e->getMessage());
+                // It did leave: the listener read what curl sent.
+                self::assertStringStartsWith('GET /lines?token=secret ', (string) fread($pipes[1], 200));
+            }
+        } finally {
+            proc_terminate($listener);
+            proc_close($listener);
+            unlink($errors);
+        }
     }
 
     public function testNoServerIsAFailureThatMayBeRepeated(): void
     {
         try {
-            // Long enough for the refusal itself to arrive: on Windows it takes about two seconds.
-            (new CurlTransport())->send(new Request('GET', 'http://127.0.0.1:1/'), 10.0);
+            // Nothing can listen on port 0, and a connection to it is refused at once on every
+            // system: a port that is merely closed takes Windows two seconds to refuse.
+            (new CurlTransport())->send(new Request('GET', 'http://127.0.0.1:0/'), 10.0);
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
             self::assertTrue($e->isRetryable());
             self::assertTrue($e->certainlyNotPerformed());
         }
+    }
+
+    public function testTheListOfFailuresThatComeBeforeSendingDoesNotChangeUnnoticed(): void
+    {
+        $list = (new \ReflectionClassConstant(CurlTransport::class, 'ERRORS_BEFORE_SENDING'))->getValue();
+
+        self::assertEqualsCanonicalizing(
+            [CURLE_COULDNT_RESOLVE_PROXY, CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT],
+            $list,
+            'A failure added here promises that curl gives it only before a byte of the request is sent: after it a call that charges is sent again',
+        );
     }
 
     public function testOneTransportSendsRequestAfterRequestWithoutMixingThem(): void

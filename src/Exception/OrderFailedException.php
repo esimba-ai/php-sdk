@@ -65,7 +65,7 @@ final class OrderFailedException extends EsimbaException
 
     private function fromResult(string $field): ?string
     {
-        $result = $this->lastResponse['result'];
+        $result = $this->lastResponse['result'] ?? null;
         $value = is_array($result) ? ($result[$field] ?? null) : null;
 
         return is_string($value) && $value !== '' ? $value : null;
