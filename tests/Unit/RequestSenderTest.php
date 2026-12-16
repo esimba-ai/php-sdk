@@ -214,10 +214,9 @@ final class RequestSenderTest extends TestCase
         }
     }
 
-    public function testWriteWithoutIdempotencyKeyIsNeverRepeated(): void
+    public function testAWriteWithoutAKeyThatMayHaveRunIsNotSentAgain(): void
     {
         $this->transport->push(new TransportException('timeout', true));
-
         try {
             $this->sender()->post('line/1/block', ['reason' => 'lost']);
             self::fail('Expected a TransportException');
@@ -234,9 +233,32 @@ final class RequestSenderTest extends TestCase
         }
     }
 
+    public function testAWriteWithoutAKeyThatDidNotStartIsSentAgain(): void
+    {
+        $this->transport->push(
+            new TransportException('no connection', true, null, true),
+            new Response(429, ['Retry-After' => '2']),
+            FakeTransport::json(['ack' => 'success']),
+        );
+
+        $this->sender()->post('line/1/block', ['reason' => 'lost']);
+
+        $requests = $this->transport->requests();
+        self::assertCount(3, $requests);
+        self::assertSame([1.0, 2.0], $this->sleeper->slept);
+        foreach ($requests as $request) {
+            self::assertNull($request->header('Idempotency-Key'));
+            self::assertSame('{"reason":"lost"}', $request->body);
+        }
+    }
+
     public function testOrderGetsAnIdempotencyKeyAndRepeatsWithTheSameKeyAndBody(): void
     {
-        $this->transport->push(new TransportException('timeout', true), new Response(500), FakeTransport::json(['ack' => 'success']));
+        $this->transport->push(
+            new TransportException('no connection', true, null, true),
+            new Response(429, ['Retry-After' => '2']),
+            FakeTransport::json(['ack' => 'success']),
+        );
 
         $this->sender()->post('line/create', ['bundle_id' => 5, 'refill_mb' => 1024], null, true);
 
@@ -245,9 +267,74 @@ final class RequestSenderTest extends TestCase
         $key = $requests[0]->header('Idempotency-Key');
         self::assertNotNull($key);
         self::assertMatchesRegularExpression('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/', $key);
-        self::assertSame($key, $requests[1]->header('Idempotency-Key'));
-        self::assertSame($key, $requests[2]->header('Idempotency-Key'));
-        self::assertSame($requests[0]->body, $requests[2]->body);
+        foreach ($requests as $request) {
+            self::assertSame($key, $request->header('Idempotency-Key'));
+            self::assertSame($requests[0]->body, $request->body);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{Response|TransportException}>
+     */
+    public static function failuresAfterWhichAnOrderMayHaveRun(): iterable
+    {
+        yield 'timeout' => [new TransportException('timeout', true)];
+        yield 'broken transfer' => [new TransportException('recv failure', true)];
+        yield '500' => [new Response(500)];
+        yield '502' => [new Response(502)];
+        yield '503' => [new Response(503)];
+        yield '504' => [new Response(504)];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('failuresAfterWhichAnOrderMayHaveRun')]
+    public function testAnOrderThatMayHaveRunIsNotSentAgain(Response|TransportException $failure): void
+    {
+        $this->transport->push($failure, FakeTransport::json(['ack' => 'success']));
+
+        try {
+            $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
+            self::fail('Expected the failure to reach the caller');
+        } catch (TransportException|ServerException) {
+            self::assertCount(1, $this->transport->requests());
+            self::assertSame([], $this->sleeper->slept);
+        }
+    }
+
+    public function testTheSameFailuresOfAReadAreRepeated(): void
+    {
+        $this->transport->push(new TransportException('timeout', true), new Response(500), new Response(502), FakeTransport::json(['ack' => 'success']));
+
+        $this->sender()->get('lines');
+
+        self::assertCount(4, $this->transport->requests());
+    }
+
+    public function testCallsThatChargeGetALongerTimeoutUnlessTheCallerSetsOne(): void
+    {
+        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]));
+        $sender = $this->sender();
+
+        $sender->post('line/create', ['bundle_id' => 5], null, true);
+        $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(timeout: 20.0), true);
+        $sender->post('line/1/block', ['reason' => 'lost']);
+        $sender->get('lines');
+
+        self::assertSame([90.0, 20.0, 30.0, 30.0], $this->transport->timeouts());
+    }
+
+    public function testAConfiguredTimeoutLongerThanTheChargingOneIsKept(): void
+    {
+        $this->transport->push(FakeTransport::json([]));
+        $sender = new RequestSender(
+            new Config('https://api.test/api/v2', 'key-1', 'token-1', 120.0),
+            $this->transport,
+            new RetryPolicy(0),
+            $this->sleeper,
+        );
+
+        $sender->post('line/create', ['bundle_id' => 5], null, true);
+
+        self::assertSame([120.0], $this->transport->timeouts());
     }
 
     public function testEveryOrderGetsItsOwnKey(): void
@@ -366,17 +453,19 @@ final class RequestSenderTest extends TestCase
         }
     }
 
-    public function testIdempotencyConflictThatDoesNotClearIsThrownWithItsCode(): void
+    public function testAConflictOverTheKeyGoesToTheCallerAtOnce(): void
     {
         $conflict = FakeTransport::json(['message' => 'in progress', 'error_info' => ['code' => ErrorCode::IDEMPOTENCY_CONFLICT]], 409);
-        $this->transport->push($conflict, $conflict);
+        $this->transport->push($conflict, FakeTransport::json(['ack' => 'success']));
 
         try {
-            $this->sender(retries: 1)->post('line/create', ['bundle_id' => 5], null, true);
+            $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
             self::fail('Expected an IdempotencyException');
         } catch (IdempotencyException $e) {
             self::assertSame(ErrorCode::IDEMPOTENCY_CONFLICT, $e->errorCode());
-            self::assertCount(2, $this->transport->requests());
+            // Not asked again: a chain of repeats could outlast the server's guard of the first request.
+            self::assertCount(1, $this->transport->requests());
+            self::assertSame([], $this->sleeper->slept);
         }
     }
 
@@ -400,20 +489,92 @@ final class RequestSenderTest extends TestCase
         }
     }
 
-    public function testIdempotencyConflictIsRepeatedAndMismatchIsNot(): void
+    public function testAKeyUsedWithAnotherBodyIsNotRepeated(): void
     {
-        $conflict = FakeTransport::json(['message' => 'in progress', 'error_info' => ['code' => ErrorCode::IDEMPOTENCY_CONFLICT]], 409);
-        $this->transport->push($conflict, FakeTransport::json(['ack' => 'success']));
-        $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
-        self::assertCount(2, $this->transport->requests());
-
         $this->transport->push(FakeTransport::json(['message' => 'other body', 'error_info' => ['code' => ErrorCode::IDEMPOTENCY_KEY_MISMATCH]], 422));
+
         try {
             $this->sender()->post('line/create', ['bundle_id' => 6], null, true);
             self::fail('Expected an IdempotencyException');
         } catch (IdempotencyException $e) {
             self::assertSame(ErrorCode::IDEMPOTENCY_KEY_MISMATCH, $e->errorCode());
-            self::assertCount(3, $this->transport->requests());
+            self::assertCount(1, $this->transport->requests());
+        }
+    }
+
+    public function testWithoutAKeyAnOrderStillGetsTheLongerTimeoutAndTheSameCarefulRepeat(): void
+    {
+        $this->transport->push(new TransportException('no connection', true, null, true), FakeTransport::json(['ack' => 'success']));
+
+        $this->sender(autoIdempotency: false)->post('line/create', ['bundle_id' => 5], null, true);
+
+        self::assertCount(2, $this->transport->requests());
+        self::assertNull($this->transport->requests()[0]->header('Idempotency-Key'));
+        self::assertSame([90.0, 90.0], $this->transport->timeouts());
+    }
+
+    public function testAFailedCallSaysWhichKeyItWentWith(): void
+    {
+        $this->transport->push(new TransportException('timeout', true), new Response(500), FakeTransport::json(['ack' => 'fail', 'code' => 'payment_failed'], 400), new Response(500));
+        $sender = $this->sender();
+
+        // The key the SDK made itself: the only way for the caller to learn it.
+        try {
+            $sender->post('line/create', ['bundle_id' => 5], null, true);
+            self::fail('Expected a TransportException');
+        } catch (TransportException $e) {
+            self::assertNotNull($e->idempotencyKey());
+            self::assertSame($this->transport->requests()[0]->header('Idempotency-Key'), $e->idempotencyKey());
+        }
+
+        // The caller's own key, on a server failure and on a refusal alike.
+        $own = '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11';
+        foreach ([ServerException::class, ApiException::class] as $expected) {
+            try {
+                $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(idempotencyKey: $own), true);
+                self::fail('Expected ' . $expected);
+            } catch (ApiException $e) {
+                self::assertInstanceOf($expected, $e);
+                self::assertSame($own, $e->idempotencyKey());
+            }
+        }
+
+        // A call that carries no key has none to report.
+        try {
+            $sender->post('line/1/block', ['reason' => 'lost']);
+            self::fail('Expected a ServerException');
+        } catch (ServerException $e) {
+            self::assertNull($e->idempotencyKey());
+        }
+    }
+
+    public function testACallGivenATimeLimitCutsItsTriesToFit(): void
+    {
+        $this->transport->push(FakeTransport::json(['ok' => true]), FakeTransport::json(['ok' => true]));
+        $sender = $this->sender();
+
+        $sender->get('request/1', [], null, 5.0);
+        $sender->get('request/1', [], null, 0.0);
+
+        [$cut, $shortest] = $this->transport->timeouts();
+        self::assertGreaterThan(4.0, $cut);
+        self::assertLessThanOrEqual(5.0, $cut);
+        // Even with no time left a try gets a second: a timeout of zero would mean "no timeout".
+        self::assertSame(1.0, $shortest);
+    }
+
+    public function testACallGivenATimeLimitDoesNotRetryPastIt(): void
+    {
+        $this->transport->push(new Response(500, ['X-Request-Id' => 'req-1']), FakeTransport::json(['ok' => true]));
+
+        try {
+            // The pause before a second try is a second: more than is left.
+            $this->sender()->get('request/1', [], null, 0.5);
+            self::fail('Expected a ServerException');
+        } catch (ServerException $e) {
+            self::assertSame('req-1', $e->requestId());
+            self::assertCount(1, $this->transport->requests());
+            self::assertSame([], $this->sleeper->slept);
         }
     }
 

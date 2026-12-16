@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Tests\Unit;
 
-use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\TransportException;
+use Esimba\Sdk\Http\Repeat;
 use Esimba\Sdk\Http\Response;
 use Esimba\Sdk\Http\RetryPolicy;
 use PHPUnit\Framework\TestCase;
@@ -17,53 +17,53 @@ final class RetryPolicyTest extends TestCase
         $policy = new RetryPolicy(3);
 
         foreach ([429, 500, 502, 503, 504] as $status) {
-            self::assertTrue($policy->shouldRetry(1, true, new Response($status), null), (string) $status);
+            self::assertTrue($policy->shouldRetry(1, Repeat::Always, new Response($status), null), (string) $status);
         }
         foreach ([400, 401, 403, 404, 409, 422, 501] as $status) {
-            self::assertFalse($policy->shouldRetry(1, true, new Response($status), null), (string) $status);
+            self::assertFalse($policy->shouldRetry(1, Repeat::Always, new Response($status), null), (string) $status);
         }
-    }
-
-    public function testNothingIsRepeatedWhenItIsNotSafe(): void
-    {
-        $policy = new RetryPolicy(3);
-
-        self::assertFalse($policy->shouldRetry(1, false, new Response(503), null));
-        self::assertFalse($policy->shouldRetry(1, false, null, new TransportException('timeout', true)));
-        self::assertFalse($policy->shouldRetry(1, false, new Response(409), null, ErrorCode::IDEMPOTENCY_CONFLICT));
     }
 
     public function testAttemptsAreLimited(): void
     {
         $policy = new RetryPolicy(2);
 
-        self::assertTrue($policy->shouldRetry(1, true, new Response(500), null));
-        self::assertTrue($policy->shouldRetry(2, true, new Response(500), null));
-        self::assertFalse($policy->shouldRetry(3, true, new Response(500), null));
-        self::assertFalse((new RetryPolicy(0))->shouldRetry(1, true, new Response(500), null));
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, new Response(500), null));
+        self::assertTrue($policy->shouldRetry(2, Repeat::Always, new Response(500), null));
+        self::assertFalse($policy->shouldRetry(3, Repeat::Always, new Response(500), null));
+        self::assertFalse((new RetryPolicy(0))->shouldRetry(1, Repeat::Always, new Response(500), null));
     }
 
     public function testAWaitLongerThanTheBudgetIsNotRepeated(): void
     {
         $policy = new RetryPolicy(3, 1.0, 15.0);
 
-        self::assertTrue($policy->shouldRetry(1, true, new Response(429, ['Retry-After' => '15']), null));
-        self::assertFalse($policy->shouldRetry(1, true, new Response(429, ['Retry-After' => '16']), null));
-        self::assertFalse($policy->shouldRetry(1, true, new Response(503, ['Retry-After' => '60']), null));
-        self::assertTrue($policy->shouldRetry(1, true, new Response(503), null));
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, new Response(429, ['Retry-After' => '15']), null));
+        self::assertFalse($policy->shouldRetry(1, Repeat::Always, new Response(429, ['Retry-After' => '16']), null));
+        self::assertFalse($policy->shouldRetry(1, Repeat::Always, new Response(503, ['Retry-After' => '60']), null));
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, new Response(503), null));
     }
 
     public function testNetworkFailuresFollowTheirOwnFlag(): void
     {
         $policy = new RetryPolicy(3);
 
-        self::assertTrue($policy->shouldRetry(1, true, null, new TransportException('timeout', true)));
-        self::assertFalse($policy->shouldRetry(1, true, null, new TransportException('certificate', false)));
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, null, new TransportException('timeout', true)));
+        self::assertFalse($policy->shouldRetry(1, Repeat::Always, null, new TransportException('certificate', false)));
     }
 
-    public function testIdempotencyConflictIsRepeated(): void
+    public function testAConflictOverTheKeyIsNeverWaitedOut(): void
     {
-        self::assertTrue((new RetryPolicy(3))->shouldRetry(1, true, new Response(409), null, ErrorCode::IDEMPOTENCY_CONFLICT));
+        $policy = new RetryPolicy(3);
+
+        foreach ([Repeat::IfNotStarted, Repeat::Always] as $repeat) {
+            self::assertFalse($policy->shouldRetry(1, $repeat, new Response(409), null));
+        }
+    }
+
+    public function testAFailureBeforeSendingThatCannotPassIsNotRepeated(): void
+    {
+        self::assertFalse((new RetryPolicy(3))->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('bad proxy name', false, null, true)));
     }
 
     public function testDelayDoublesAndAddsUpToAQuarter(): void
@@ -100,5 +100,26 @@ final class RetryPolicyTest extends TestCase
         self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => '1e999'])));
         self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => '999999999'])));
         self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 10 * 86400) . ' GMT'])));
+    }
+
+    public function testAWriteIsRepeatedOnlyWhenTheFirstTryDidNotStart(): void
+    {
+        $policy = new RetryPolicy(3);
+
+        // Turned away before it ran.
+        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null));
+        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('no connection', true, null, true)));
+
+        // May have run, or be running still. A 503 too: on a write it can only come from a proxy.
+        foreach ([500, 502, 503, 504] as $status) {
+            self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response($status), null), (string) $status);
+        }
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, null, new TransportException('timeout', true)));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(422), null));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(409), null));
+
+        // The limits of any repeat still hold.
+        self::assertFalse($policy->shouldRetry(4, Repeat::IfNotStarted, new Response(429), null));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429, ['Retry-After' => '60']), null));
     }
 }

@@ -1,7 +1,7 @@
 # esimba.ai PHP SDK
 
 PHP client for the esimba.ai partner API v2. **Work in progress, not released yet:** the request
-plumbing, the catalogue and the account (balance, transactions) are in place; lines and orders are not.
+plumbing, the catalogue, the account, lines and orders are in place; refunds, the sandbox call and webhooks are not.
 
 Requires PHP 8.3 or newer with the `curl` and `json` extensions.
 
@@ -36,6 +36,41 @@ foreach ($esimba->account()->iterateTransactions() as $transaction) {
     // one record at a time, pages are requested as the loop reaches them
 }
 ```
+
+Ordering and managing lines:
+
+```php
+$order = $esimba->orders()->create(LineOrder::forBundle(42, refillMb: 1024));
+$iccid = $order['sim_card']['iccid'];        // for several lines ['sim_card'] is a list of them
+$lpa   = $order['sim_card']['lpa_code'];     // what the phone needs to install the eSIM
+
+$esimba->lines()->refill($iccid, amountMb: 1024);
+$esimba->lines()->block($iccid, 'reported lost');
+
+// Bundles that are ordered asynchronously answer with a request id:
+$placed = $esimba->orders()->createAsync(LineOrder::forBundle(77, refillDays: 7));
+$done   = $esimba->orders()->waitForRequest($placed['request_id']);   // RequestPendingException when it takes too long
+```
+
+Orders, refills and `addPlan()` charge the account, so the SDK is careful with them. Each carries an
+`Idempotency-Key` and is sent again by itself only when the first try certainly did not start (no
+connection, or the request limit turned it away). Every other write, a block or a note, is repeated
+by the same rule. For the calls that charge the SDK waits at least 90 seconds, since the server may
+be waiting for a card payment: run them from a queue job or a console command, not inside a web
+request.
+
+After a timeout or a server failure you get the error, and the order may have gone through. Only
+a `TransportException` whose `failedBeforeSending()` is true says the order was certainly not
+placed; `isRetryable()` does not. Look at the account's lines and transactions first. Repeating the call with the same key
+(`new RequestOptions(idempotencyKey: $uuid)`) is safe only when the first try ended well: the
+server then answers with its result. A first try that failed half-way, or is still running, is
+carried out again. The key the failed call went with, yours or the one the SDK made, is in the
+exception: `$e->idempotencyKey()`.
+
+If you pass your own HTTP client (`Psr18Transport`), make it open a new connection for every write.
+A client built on libcurl otherwise sends a write again by itself when a kept connection dies
+without an answer, and the order is placed twice. For Guzzle: `'curl' => [CURLOPT_FRESH_CONNECT => true]`.
+The default transport does this already.
 
 ## Development
 

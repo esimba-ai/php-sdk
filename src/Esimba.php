@@ -9,10 +9,13 @@ use Esimba\Sdk\Http\CurlTransport;
 use Esimba\Sdk\Http\ErrorParser;
 use Esimba\Sdk\Http\RequestSender;
 use Esimba\Sdk\Http\RetryPolicy;
+use Esimba\Sdk\Http\Sleeper;
 use Esimba\Sdk\Http\Transport;
 use Esimba\Sdk\Http\UsleepSleeper;
 use Esimba\Sdk\Services\AccountService;
 use Esimba\Sdk\Services\BundlesService;
+use Esimba\Sdk\Services\LinesService;
+use Esimba\Sdk\Services\OrdersService;
 use Esimba\Sdk\Testing\FakeTransport;
 use Psr\Log\LoggerInterface;
 use Psr\SimpleCache\CacheInterface;
@@ -35,6 +38,12 @@ final class Esimba
 
     private ?BundlesService $bundles = null;
 
+    private ?LinesService $lines = null;
+
+    private ?OrdersService $orders = null;
+
+    private Sleeper $sleeper;
+
     /**
      * @param Transport|null       $transport how requests are sent; curl by default, Psr18Transport for your own HTTP client
      * @param LoggerInterface|null $logger    gets one record per request: route, status, request id, time; never keys or bodies
@@ -44,25 +53,34 @@ final class Esimba
     public function __construct(Config $config, ?Transport $transport = null, ?LoggerInterface $logger = null, ?CacheInterface $cache = null)
     {
         $this->catalogueCache = new CatalogueCache($cache, $config);
+        $this->sleeper = new UsleepSleeper();
         $this->sender = new RequestSender(
             $config,
             $transport ?? new CurlTransport(),
             new RetryPolicy($config->retries),
-            new UsleepSleeper(),
+            $this->sleeper,
             new ErrorParser(),
             $logger,
         );
     }
 
     /**
-     * An SDK for your tests: no network, answers come from the FakeTransport, nothing is retried.
+     * An SDK for your tests: no network, answers come from the FakeTransport, nothing is retried,
+     * and waiting for an asynchronous order does not really wait.
      *
      *     $transport = (new FakeTransport())->push(FakeTransport::json(['ack' => 'success', 'account_balance' => 10]));
      *     $esimba = Esimba::fake($transport);
      */
     public static function fake(FakeTransport $transport): self
     {
-        return new self(new Config('https://sdk.invalid/api/v2', 'fake-api-key', 'fake-access-token', retries: 0), $transport);
+        $esimba = new self(new Config('https://sdk.invalid/api/v2', 'fake-api-key', 'fake-access-token', retries: 0), $transport);
+        $esimba->sleeper = new class () implements Sleeper {
+            public function sleep(float $seconds): void
+            {
+            }
+        };
+
+        return $esimba;
     }
 
     public function account(): AccountService
@@ -73,5 +91,15 @@ final class Esimba
     public function bundles(): BundlesService
     {
         return $this->bundles ??= new BundlesService($this->sender, $this->catalogueCache);
+    }
+
+    public function lines(): LinesService
+    {
+        return $this->lines ??= new LinesService($this->sender);
+    }
+
+    public function orders(): OrdersService
+    {
+        return $this->orders ??= new OrdersService($this->sender, $this->sleeper);
     }
 }
