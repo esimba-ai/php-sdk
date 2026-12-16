@@ -183,4 +183,15 @@ final class ErrorParserTest extends TestCase
         self::assertSame('The API refused the request (HTTP 400)', $e->getMessage());
         self::assertSame([], $e->details());
     }
+
+    public function testUnknownCodeOfAServerFailureIsAServerException(): void
+    {
+        $failure = $this->parse(FakeTransport::json(['ack' => 'fail', 'message' => 'x', 'code' => 'provider_down'], 503));
+        self::assertInstanceOf(ServerException::class, $failure);
+        self::assertSame('provider_down', $failure->errorCode());
+
+        $refusal = $this->parse(FakeTransport::json(['ack' => 'fail', 'message' => 'x', 'code' => 'brand_new_rule'], 422));
+        self::assertNotNull($refusal);
+        self::assertSame(ApiException::class, $refusal::class);
+    }
 }

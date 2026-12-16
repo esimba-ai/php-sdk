@@ -64,6 +64,17 @@ final class RequestSender
     }
 
     /**
+     * A route with values put into it, each encoded as one path segment, so that a value holding
+     * "/", "?" or ".." cannot lead the request to another route.
+     *
+     *     RequestSender::path('line/%s/get_details', $iccid)
+     */
+    public static function path(string $template, string|int ...$segments): string
+    {
+        return vsprintf($template, array_map(static fn (string|int $segment): string => rawurlencode((string) $segment), $segments));
+    }
+
+    /**
      * @param array<string, mixed>      $query
      * @param array<string, mixed>|null $body
      */
@@ -87,7 +98,10 @@ final class RequestSender
             try {
                 $response = $this->transport->send($request, $timeout);
                 // Numbers too big for an integer (an ICCID has 19-20 digits) stay exact as strings.
-                $decoded = $response->body === '' ? [] : json_decode($response->body, true, 512, JSON_BIGINT_AS_STRING);
+                // An empty body is an answer only with 204; an empty 200 is a proxy's doing, not the API's.
+                $decoded = $response->body === '' && $response->status === 204
+                    ? []
+                    : json_decode($response->body, true, 512, JSON_BIGINT_AS_STRING);
                 $refusal = $this->errorParser->toException($response, $decoded);
             } catch (TransportException $e) {
                 $failure = $e;

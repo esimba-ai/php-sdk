@@ -20,6 +20,9 @@ final class RetryPolicy
 {
     private const array RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
 
+    /** No Retry-After is read as longer than a day: "1e999" must not become an endless wait. */
+    private const float RETRY_AFTER_LIMIT = 86400.0;
+
     /**
      * @param int                   $maxRetries repeats after the first attempt
      * @param float                 $baseDelay  seconds before the first repeat; doubles each time
@@ -94,11 +97,11 @@ final class RetryPolicy
             return null;
         }
         if (is_numeric($value)) {
-            return max(0.0, (float) $value);
+            return min(self::RETRY_AFTER_LIMIT, max(0.0, (float) $value));
         }
 
         $time = strtotime($value);
 
-        return $time === false ? null : (float) max(0, $time - time());
+        return $time === false ? null : min(self::RETRY_AFTER_LIMIT, (float) max(0, $time - time()));
     }
 }

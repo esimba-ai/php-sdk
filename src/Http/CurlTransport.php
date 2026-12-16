@@ -7,7 +7,9 @@ namespace Esimba\Sdk\Http;
 use Esimba\Sdk\Exception\TransportException;
 
 /**
- * The default transport: plain curl, no other dependencies.
+ * The default transport: plain curl, no other dependencies. One object keeps one connection open
+ * and reuses it for the next request, so a series of calls does not pay for a new TLS handshake
+ * each time.
  */
 final class CurlTransport implements Transport
 {
@@ -24,18 +26,27 @@ final class CurlTransport implements Transport
 
     private const float CONNECT_TIMEOUT = 10.0;
 
+    private ?\CurlHandle $handle = null;
+
     public function send(#[\SensitiveParameter] Request $request, float $timeout): Response
     {
         if ($request->url === '' || $request->method === '') {
             throw new TransportException('A request needs a method and a URL');
         }
 
-        $handle = curl_init();
-        if ($handle === false) {
-            throw new TransportException('Could not initialise curl');
+        if ($this->handle === null) {
+            $created = curl_init();
+            if ($created === false) {
+                throw new TransportException('Could not initialise curl');
+            }
+            $this->handle = $created;
         }
+        $handle = $this->handle;
+        // Settings of the previous request go, the open connection stays.
+        curl_reset($handle);
 
-        $headerLines = [];
+        // Without this curl asks "Expect: 100-continue" for a larger body and may wait a second for the answer.
+        $headerLines = ['Expect:'];
         foreach ($request->headers as $name => $value) {
             $headerLines[] = $name . ': ' . $value;
         }
@@ -52,7 +63,15 @@ final class CurlTransport implements Transport
             CURLOPT_TIMEOUT_MS        => (int) ceil($timeout * 1000),
             CURLOPT_CONNECTTIMEOUT_MS => (int) ceil(min($timeout, self::CONNECT_TIMEOUT) * 1000),
             CURLOPT_PROTOCOLS         => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            // Every compression this curl build can undo: the bundle list is hundreds of kilobytes.
+            CURLOPT_ENCODING          => '',
+            // A timeout under a second is otherwise cut short by the system resolver on some builds.
+            CURLOPT_NOSIGNAL          => true,
             CURLOPT_HEADERFUNCTION    => static function (\CurlHandle $handle, string $line) use (&$responseHeaders): int {
+                if (str_starts_with($line, 'HTTP/')) {
+                    // A new status line: headers of an interim answer (100 Continue, a proxy's 200) are not the response's.
+                    $responseHeaders = [];
+                }
                 $colon = strpos($line, ':');
                 if ($colon !== false) {
                     $responseHeaders[strtolower(trim(substr($line, 0, $colon)))] = trim(substr($line, $colon + 1));

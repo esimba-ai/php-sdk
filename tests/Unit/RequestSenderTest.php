@@ -554,4 +554,26 @@ final class RequestSenderTest extends TestCase
             self::assertStringNotContainsString('q-1', $logged);
         }
     }
+
+    public function testAnEmptyBodyWithStatus200IsNotAnAnswer(): void
+    {
+        $this->transport->push(new Response(200, ['X-Request-Id' => 'req-9']));
+
+        try {
+            $this->sender(retries: 0)->get('account_balance');
+            self::fail('Expected an ApiException');
+        } catch (ApiException $e) {
+            self::assertSame(200, $e->httpStatus());
+            self::assertSame('req-9', $e->requestId());
+            self::assertNull($e->errorCode());
+        }
+    }
+
+    public function testPathValuesAreEncodedAsOneSegmentEach(): void
+    {
+        self::assertSame('line/8910300000005211234/get_details', RequestSender::path('line/%s/get_details', '8910300000005211234'));
+        self::assertSame('bundles/42', RequestSender::path('bundles/%s', 42));
+        self::assertSame('line/..%2F..%2Faccount_balance%3Fa%3D1%23x/refill', RequestSender::path('line/%s/refill', '../../account_balance?a=1#x'));
+        self::assertSame('a/b%20c/d%25', RequestSender::path('a/%s/%s', 'b c', 'd%'));
+    }
 }

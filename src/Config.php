@@ -22,6 +22,8 @@ final readonly class Config implements \JsonSerializable
      * @param bool        $autoIdempotency generate an Idempotency-Key for orders and refills when none is given
      * @param bool        $allowInsecureHttp accept an http:// base_url for a host that is not local. The keys travel
      *                                     in request headers, so use it only for a development server you trust
+     * @param int         $cacheTtl        seconds a catalogue answer stays in the cache given to Esimba; without a
+     *                                     cache nothing is stored
      *
      * @throws ConfigException
      */
@@ -34,6 +36,7 @@ final readonly class Config implements \JsonSerializable
         public ?string $userAgent = null,
         public bool $autoIdempotency = true,
         public bool $allowInsecureHttp = false,
+        public int $cacheTtl = 3600,
     ) {
         $baseUrl = rtrim(trim($baseUrl), '/');
         $parts = parse_url($baseUrl);
@@ -67,6 +70,9 @@ final readonly class Config implements \JsonSerializable
         if ($retries < 0 || $retries > 10) {
             throw new ConfigException('retries must be between 0 and 10');
         }
+        if ($cacheTtl < 1 || $cacheTtl > 86400) {
+            throw new ConfigException('cache_ttl must be between 1 and 86400 seconds');
+        }
 
         $this->baseUrl = $baseUrl;
     }
@@ -74,7 +80,7 @@ final readonly class Config implements \JsonSerializable
     /**
      * Builds the config from an array, e.g. from your framework's settings.
      * Keys: base_url, api_key, access_token (required); timeout, retries, user_agent, idempotency ("auto" or "off"),
-     * allow_insecure_http.
+     * allow_insecure_http, cache_ttl.
      *
      * @param array<string, mixed> $options
      *
@@ -82,7 +88,7 @@ final readonly class Config implements \JsonSerializable
      */
     public static function fromArray(#[\SensitiveParameter] array $options): self
     {
-        $known = ['base_url', 'api_key', 'access_token', 'timeout', 'retries', 'user_agent', 'idempotency', 'allow_insecure_http'];
+        $known = ['base_url', 'api_key', 'access_token', 'timeout', 'retries', 'user_agent', 'idempotency', 'allow_insecure_http', 'cache_ttl'];
         $unknown = array_diff(array_keys($options), $known);
         if ($unknown !== []) {
             throw new ConfigException('Unknown config keys: ' . implode(', ', $unknown));
@@ -105,6 +111,10 @@ final readonly class Config implements \JsonSerializable
         if (! is_int($retries) && ! (is_string($retries) && ctype_digit($retries))) {
             throw new ConfigException('retries must be an integer');
         }
+        $cacheTtl = $options['cache_ttl'] ?? 3600;
+        if (! is_int($cacheTtl) && ! (is_string($cacheTtl) && ctype_digit($cacheTtl))) {
+            throw new ConfigException('cache_ttl must be an integer');
+        }
         if ($userAgent !== null && ! is_string($userAgent)) {
             throw new ConfigException('user_agent must be a string');
         }
@@ -123,7 +133,7 @@ final readonly class Config implements \JsonSerializable
         /** @var string $accessToken */
         $accessToken = $options['access_token'];
 
-        return new self($baseUrl, $apiKey, $accessToken, (float) $timeout, (int) $retries, $userAgent, $idempotency === 'auto', $allowInsecureHttp);
+        return new self($baseUrl, $apiKey, $accessToken, (float) $timeout, (int) $retries, $userAgent, $idempotency === 'auto', $allowInsecureHttp, (int) $cacheTtl);
     }
 
     /**
@@ -148,6 +158,7 @@ final readonly class Config implements \JsonSerializable
             'userAgent'         => $this->userAgent,
             'autoIdempotency'   => $this->autoIdempotency,
             'allowInsecureHttp' => $this->allowInsecureHttp,
+            'cacheTtl'          => $this->cacheTtl,
         ];
     }
 

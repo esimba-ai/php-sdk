@@ -94,4 +94,11 @@ final class RetryPolicyTest extends TestCase
         self::assertNotNull($inAMinute);
         self::assertEqualsWithDelta(60.0, $inAMinute, 2.0);
     }
+
+    public function testRetryAfterIsNeverLongerThanADay(): void
+    {
+        self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => '1e999'])));
+        self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => '999999999'])));
+        self::assertSame(86400.0, RetryPolicy::retryAfter(new Response(429, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 10 * 86400) . ' GMT'])));
+    }
 }

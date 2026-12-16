@@ -20,6 +20,7 @@ final class ConfigTest extends TestCase
         self::assertSame(3, $config->retries);
         self::assertNull($config->userAgent);
         self::assertTrue($config->autoIdempotency);
+        self::assertSame(3600, $config->cacheTtl);
     }
 
     public function testFromArray(): void
@@ -115,6 +116,25 @@ final class ConfigTest extends TestCase
             self::assertStringNotContainsString('secret-key', $dump);
             self::assertStringNotContainsString('secret-token', $dump);
             self::assertStringContainsString('https://a.test/api/v2', $dump);
+            self::assertStringContainsString('cacheTtl', $dump);
+        }
+    }
+
+    public function testCacheTtlIsReadAndChecked(): void
+    {
+        $base = ['base_url' => 'https://a.test/api/v2', 'api_key' => 'k', 'access_token' => 't'];
+
+        self::assertSame(600, Config::fromArray($base + ['cache_ttl' => 600])->cacheTtl);
+        self::assertSame(86400, Config::fromArray($base + ['cache_ttl' => '86400'])->cacheTtl);
+
+        foreach ([0, -1, 86401, 'soon', 1.5, null] as $wrong) {
+            try {
+                Config::fromArray($base + ['cache_ttl' => $wrong]);
+                // null means "not given": the default applies.
+                self::assertNull($wrong);
+            } catch (ConfigException $e) {
+                self::assertStringContainsString('cache_ttl', $e->getMessage());
+            }
         }
     }
 }
