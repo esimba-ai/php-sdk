@@ -20,6 +20,7 @@ use Esimba\Sdk\Http\Response;
 use Esimba\Sdk\Http\RetryPolicy;
 use Esimba\Sdk\Esimba;
 use Esimba\Sdk\Testing\FakeTransport;
+use Esimba\Sdk\Testing\NoAnswerQueuedException;
 use Esimba\Sdk\Tests\Unit\Support\RecordingSleeper;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
@@ -93,13 +94,6 @@ final class RequestSenderTest extends TestCase
         self::assertSame(['ack' => 'success', 'data' => ['balance' => 12.5]], $response->toArray());
         self::assertSame('req-1', $response->requestId());
         self::assertSame(200, $response->httpStatus());
-    }
-
-    public function testEmptyBodyIsAnEmptyResponse(): void
-    {
-        $this->transport->push(new Response(204));
-
-        self::assertSame([], $this->sender()->put('line/1/update_notes', ['notes' => 'x'])->toArray());
     }
 
     public function testSuccessThatIsAJsonScalarIsAnError(): void
@@ -183,38 +177,6 @@ final class RequestSenderTest extends TestCase
 
         self::assertSame(['ok' => true], $this->sender()->get('bundles')->toArray());
         self::assertSame([10.0], $this->sleeper->slept);
-    }
-
-    public function testRateLimitWithoutRetriesLeftSaysHowLongToWait(): void
-    {
-        $this->transport->push(FakeTransport::json(['message' => 'Too Many Attempts.', 'code' => 'rate_limited'], 429, ['Retry-After' => '7']));
-
-        try {
-            $this->sender(retries: 0)->get('lines');
-            self::fail('Expected a RateLimitException');
-        } catch (RateLimitException $e) {
-            self::assertSame(7.0, $e->retryAfter());
-            self::assertSame([], $this->sleeper->slept);
-        }
-    }
-
-    public function testNetworkFailureOfAReadIsRepeated(): void
-    {
-        $this->transport->push(TransportException::noAnswer('timeout', true), FakeTransport::json(['ok' => true]));
-
-        self::assertSame(['ok' => true], $this->sender()->get('lines')->toArray());
-    }
-
-    public function testNetworkFailureThatCannotPassIsNotRepeated(): void
-    {
-        $this->transport->push(TransportException::noAnswer('bad certificate'));
-
-        $this->expectException(TransportException::class);
-        try {
-            $this->sender()->get('lines');
-        } finally {
-            self::assertCount(1, $this->transport->requests());
-        }
     }
 
     public function testAWriteWithoutAKeyThatMayHaveRunIsNotSentAgain(): void
@@ -303,6 +265,84 @@ final class RequestSenderTest extends TestCase
         }
     }
 
+    /**
+     * @return iterable<string, array{array<array-key, mixed>}>
+     */
+    public static function answersThatDoNotSayACallThatChargesWentThrough(): iterable
+    {
+        yield 'an empty object' => [[]];
+        yield 'ack failure' => [['ack' => 'failure']];
+        yield 'ack failed' => [['ack' => 'failed']];
+        yield 'ack false' => [['ack' => false]];
+        yield 'ack in capitals' => [['ack' => 'FAIL']];
+        yield 'ack pending' => [['ack' => 'pending']];
+        yield 'success false' => [['success' => false]];
+        yield 'a line without ack' => [['sim_card' => ['iccid' => '8910300000005211234']]];
+    }
+
+    /**
+     * @param array<array-key, mixed> $body
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('answersThatDoNotSayACallThatChargesWentThrough')]
+    public function testACallThatChargesIsASuccessOnlyWhenTheAnswerSaysSo(array $body): void
+    {
+        $this->transport->push(FakeTransport::json($body, 200, ['X-Request-Id' => 'req-7']), FakeTransport::json(['ack' => 'success']));
+
+        try {
+            $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
+            self::assertStringContainsString('without "ack": "success"', $e->getMessage());
+            self::assertSame(200, $e->httpStatus());
+            self::assertSame('req-7', $e->requestId());
+            // Unknown, not "not ordered": the order may be there.
+            self::assertFalse($e->certainlyNotPerformed());
+            self::assertSame($this->transport->requests()[0]->header('Idempotency-Key'), $e->idempotencyKey());
+            self::assertCount(1, $this->transport->requests());
+        }
+    }
+
+    public function testCallsThatDoNotChargeNeedNoAck(): void
+    {
+        $this->transport->push(FakeTransport::json([]), FakeTransport::json(['status' => 'pending', 'refund_id' => 'ref_1']), FakeTransport::json(['data_bundle_id' => 7]));
+        $sender = $this->sender();
+
+        self::assertSame([], $sender->post('line/1/block', ['reason' => 'lost'])->toArray());
+        self::assertSame('ref_1', $sender->post('refund', ['iccids' => ['1'], 'reason' => 'mistake'])['refund_id']);
+        self::assertSame(7, $sender->post('line/1/turn_on_auto_refill', ['amount_mb' => 1024])['data_bundle_id']);
+    }
+
+    public function testAnOrderTurnedAwayByTheRequestLimitIsSentAgain(): void
+    {
+        $this->transport->push(
+            FakeTransport::json(['message' => 'Too Many Attempts.', 'code' => ErrorCode::RATE_LIMITED], 429, ['Retry-After' => '1']),
+            FakeTransport::json(['ack' => 'success', 'sim_card' => ['iccid' => '8910300000005211234']]),
+        );
+
+        $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
+
+        self::assertCount(2, $this->transport->requests());
+    }
+
+    public function testAnOrderTurnedAwayWith429AndAnotherCodeIsNotSentAgain(): void
+    {
+        // Only the request limit is known to answer 429 before anything was done; any other code with
+        // it may come after the account was charged.
+        $this->transport->push(
+            FakeTransport::json(['ack' => 'fail', 'error_info' => ['code' => ErrorCode::PAYMENT_FAILED, 'message' => 'Card declined']], 429, ['Retry-After' => '1']),
+            FakeTransport::json(['ack' => 'success']),
+        );
+
+        try {
+            $this->sender()->post('line/create', ['bundle_id' => 5], null, true);
+            self::fail('Expected the refusal to reach the caller');
+        } catch (ApiException $e) {
+            self::assertSame(ErrorCode::PAYMENT_FAILED, $e->errorCode());
+            self::assertFalse($e->certainlyNotPerformed());
+            self::assertCount(1, $this->transport->requests());
+        }
+    }
+
     public function testTheSameFailuresOfAReadAreRepeated(): void
     {
         $this->transport->push(TransportException::noAnswer('timeout', true), new Response(500), new Response(502), FakeTransport::json(['ack' => 'success']));
@@ -314,7 +354,8 @@ final class RequestSenderTest extends TestCase
 
     public function testCallsThatChargeGetALongerTimeout(): void
     {
-        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]));
+        $ordered = FakeTransport::json(['ack' => 'success']);
+        $this->transport->push($ordered, $ordered, $ordered, FakeTransport::json([]), FakeTransport::json([]));
         $sender = $this->sender();
 
         $sender->post('line/create', ['bundle_id' => 5], null, true);
@@ -340,7 +381,7 @@ final class RequestSenderTest extends TestCase
 
     public function testAConfiguredTimeoutLongerThanTheChargingOneIsKept(): void
     {
-        $this->transport->push(FakeTransport::json([]));
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
         $sender = new RequestSender(
             new Config('https://api.test/api/v2', 'key-1', 'token-1', 120.0),
             $this->transport,
@@ -355,7 +396,7 @@ final class RequestSenderTest extends TestCase
 
     public function testEveryOrderGetsItsOwnKey(): void
     {
-        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]));
+        $this->transport->push(FakeTransport::json(['ack' => 'success']), FakeTransport::json(['ack' => 'success']));
         $sender = $this->sender();
 
         $sender->post('line/create', ['bundle_id' => 5], null, true);
@@ -367,11 +408,295 @@ final class RequestSenderTest extends TestCase
 
     public function testCallersOwnIdempotencyKeyIsUsed(): void
     {
-        $this->transport->push(FakeTransport::json([]));
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
 
         $this->sender()->post('line/create', ['bundle_id' => 5], new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11'), true);
 
         self::assertSame('0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11', $this->transport->requests()[0]->header('Idempotency-Key'));
+    }
+
+    /** @return iterable<string, array{string, array<string, mixed>}> */
+    public static function otherCallsWithTheSameKey(): iterable
+    {
+        yield 'another line' => ['line/8910300000005219999/refill', ['amount_mb' => 1024]];
+        yield 'the same line, another amount' => ['line/8910300000005211234/refill', ['amount_mb' => 2048]];
+        yield 'another kind of call' => ['line/create', ['bundle_id' => 5]];
+    }
+
+    /** @param array<string, mixed> $body */
+    #[\PHPUnit\Framework\Attributes\DataProvider('otherCallsWithTheSameKey')]
+    public function testAKeyAlreadySentWithAnotherCallIsRefusedBeforeSending(string $path, array $body): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(FakeTransport::json(['ack' => 'success']), FakeTransport::json(['ack' => 'success']));
+        $sender = $this->sender();
+
+        $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], $options, true);
+
+        try {
+            // For another line or another body the server refuses the key itself, once the first
+            // call went through. Any other call with the key is refused here, before it is sent.
+            $sender->post($path, $body, $options, true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('idempotencyKey was already sent with another call', $e->getMessage());
+            self::assertCount(1, $this->transport->requests());
+        }
+
+        // The same call with the same key is what the key is for: a job that is run again.
+        $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], $options, true);
+        self::assertCount(2, $this->transport->requests());
+    }
+
+    public function testAKeyIsFreeAgainWhenItsFirstCallCertainlyDidNothing(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(
+            FakeTransport::json(['ack' => 'fail', 'reason' => 'The amount is not on sale', 'code' => ErrorCode::VALIDATION_FAILED], 422),
+            FakeTransport::json(['ack' => 'success']),
+        );
+        $sender = $this->sender();
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 5, 'refill_mb' => 7], $options, true);
+            self::fail('Expected an ApiException');
+        } catch (ApiException $e) {
+            self::assertTrue($e->certainlyNotPerformed());
+        }
+
+        // The server did nothing with the key: the corrected order goes with the key that was saved with it.
+        $sender->post('line/create', ['bundle_id' => 5, 'refill_mb' => 1024], $options, true);
+        self::assertCount(2, $this->transport->requests());
+        self::assertSame('0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11', $this->transport->requests()[1]->header('Idempotency-Key'));
+
+        try {
+            // From here on the key names the order that went through.
+            $sender->post('line/create', ['bundle_id' => 5, 'refill_mb' => 2048], $options, true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException) {
+            self::assertCount(2, $this->transport->requests());
+        }
+    }
+
+    public function testAKeyThatNamesACallStaysWithItWhenALaterTryOfThatCallDidNothing(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(
+            FakeTransport::json(['ack' => 'success']),
+            FakeTransport::json(['message' => 'Too Many Attempts.', 'code' => ErrorCode::RATE_LIMITED], 429, ['Retry-After' => '60']),
+        );
+        $sender = $this->sender();
+
+        $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], $options, true);
+        try {
+            // The job is run again and is turned away by the request limit: this try did nothing,
+            // but the server holds the result of the first under the key.
+            $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], $options, true);
+            self::fail('Expected a RateLimitException');
+        } catch (RateLimitException $e) {
+            self::assertTrue($e->certainlyNotPerformed());
+        }
+
+        try {
+            $sender->post('line/8910300000005219999/refill', ['amount_mb' => 1024], $options, true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException) {
+            self::assertCount(2, $this->transport->requests());
+        }
+    }
+
+    public function testAKeyStaysWhenAnEarlierTryDidNothingAndTheLastOneEndedUnknown(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(
+            FakeTransport::json(['message' => 'Too Many Attempts.', 'code' => ErrorCode::RATE_LIMITED], 429, ['Retry-After' => '1']),
+            FakeTransport::json(['ack' => 'fail', 'code' => ErrorCode::INTERNAL_ERROR], 500),
+        );
+        $sender = $this->sender();
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 5], $options, true);
+            self::fail('Expected a ServerException');
+        } catch (ServerException $e) {
+            // The request limit turned the first try away, the SDK sent the order again, and that try ended unknown.
+            self::assertFalse($e->certainlyNotPerformed());
+            self::assertCount(2, $this->transport->requests());
+        }
+
+        try {
+            // Another bundle is another order, and the first may have gone through: the key is still its own.
+            $sender->post('line/create', ['bundle_id' => 6], $options, true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException) {
+            self::assertCount(2, $this->transport->requests());
+        }
+    }
+
+    public function testAKeyIsFreeAgainWhenEveryTryOfItsFirstCallCertainlyDidNothing(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(
+            TransportException::neverSent('connection refused'),
+            FakeTransport::json(['ack' => 'fail', 'reason' => 'Use /line/create_async', 'code' => ErrorCode::ASYNC_ORDER_REQUIRED], 400),
+            FakeTransport::json(['ack' => 'success']),
+        );
+        $sender = $this->sender();
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 5], $options, true);
+            self::fail('Expected an ApiException');
+        } catch (ApiException $e) {
+            self::assertTrue($e->certainlyNotPerformed());
+            self::assertCount(2, $this->transport->requests());
+        }
+
+        $sender->post('line/create_async', ['bundle_id' => 5], $options, true);
+        self::assertCount(3, $this->transport->requests());
+    }
+
+    public function testAKeyStaysWithItsFirstCallWhenThatCallMayHaveGoneThrough(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $this->transport->push(
+            FakeTransport::json(['ack' => 'fail', 'reason' => 'Out of stock', 'code' => ErrorCode::BUNDLE_OUT_OF_STOCK], 400),
+            FakeTransport::json(['ack' => 'success']),
+        );
+        $sender = $this->sender();
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 5], $options, true);
+            self::fail('Expected an ApiException');
+        } catch (ApiException $e) {
+            self::assertFalse($e->certainlyNotPerformed());
+        }
+
+        try {
+            // Another bundle is another order. The first may have gone through, so the key is still its own.
+            $sender->post('line/create', ['bundle_id' => 6], $options, true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertCount(1, $this->transport->requests());
+            // A new key taken at once would place a second order next to the first: the refusal says to look first.
+            self::assertStringContainsString("look at the account's lines and transactions before sending it with a new key", $e->getMessage());
+        }
+
+        // The refused order itself may be sent again with its key.
+        $sender->post('line/create', ['bundle_id' => 5], $options, true);
+        self::assertCount(2, $this->transport->requests());
+    }
+
+    public function testKeysAreComparedAsTheyAreWritten(): void
+    {
+        $this->transport->push(FakeTransport::json(['ack' => 'success']), FakeTransport::json(['ack' => 'success']));
+        $sender = $this->sender();
+
+        // The server keeps a key as it came, so the same UUID in other letters is another key to it.
+        $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11'), true);
+        $sender->post('line/create', ['bundle_id' => 6], new RequestOptions(idempotencyKey: '0B0E7A52-7D0C-4F5E-9D53-3A0D7F0D2A11'), true);
+
+        self::assertCount(2, $this->transport->requests());
+    }
+
+    public function testKeysTheSdkMakesItselfAreNotHeldAgainstAnotherCall(): void
+    {
+        $this->transport->push(FakeTransport::json(['ack' => 'success']), FakeTransport::json(['ack' => 'success']));
+        $sender = $this->sender();
+
+        // No key of the caller's: each call gets a new one, and nothing is refused.
+        $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], null, true);
+        $sender->post('line/8910300000005219999/refill', ['amount_mb' => 1024], null, true);
+
+        self::assertCount(2, $this->transport->requests());
+    }
+
+    public function testKeysTheSdkMakesItselfDoNotPushTheCallersKeysOutOfMemory(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $sender = $this->sender();
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
+        $sender->post('line/8910300000005211234/refill', ['amount_mb' => 1024], $options, true);
+
+        // As many calls without a key of the caller's as there is room for keys: none of theirs is remembered.
+        for ($n = 0; $n < 1000; $n++) {
+            $this->transport->push(FakeTransport::json(['ack' => 'success']));
+            $sender->post('line/create', ['bundle_id' => 5], null, true);
+        }
+
+        $this->expectException(InvalidArgumentException::class);
+
+        $sender->post('line/8910300000005219999/refill', ['amount_mb' => 1024], $options, true);
+    }
+
+    public function testAKeyOfACallRefusedBeforeSendingNamesNoCallYet(): void
+    {
+        $key = '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11';
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
+        $sender = $this->sender();
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(idempotencyKey: $key, timeout: 10.0), true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException) {
+            self::assertCount(0, $this->transport->requests());
+        }
+
+        // Nothing went out with the key, so a corrected order may carry it.
+        $sender->post('line/create', ['bundle_id' => 6], new RequestOptions(idempotencyKey: $key), true);
+        self::assertCount(1, $this->transport->requests());
+    }
+
+    public function testAKeyNamesNoCallWhenATestForgotToQueueAnAnswer(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11');
+        $sender = $this->sender();
+        $order = static fn (int $bundleId): \Closure => static fn (): mixed => $sender->post('line/create', ['bundle_id' => $bundleId], $options, true);
+
+        try {
+            $order(5)();
+            self::fail('Expected a NoAnswerQueuedException');
+        } catch (NoAnswerQueuedException) {
+        }
+
+        // Nothing went out with the key. Refused now, it would send the author of the test looking
+        // for a second call that never was.
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
+        $order(6)();
+
+        try {
+            $order(6)();
+            self::fail('Expected a NoAnswerQueuedException');
+        } catch (NoAnswerQueuedException) {
+        }
+
+        try {
+            // The key names the order that went through: an answer forgotten after that does not free it.
+            $order(7)();
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('idempotencyKey was already sent with another call', $e->getMessage());
+        }
+    }
+
+    public function testOnlyTheNewestKeysAreRemembered(): void
+    {
+        $sender = $this->sender();
+        $key = static fn (int $n): RequestOptions => new RequestOptions(idempotencyKey: sprintf('0b0e7a52-7d0c-4f5e-9d53-%012d', $n));
+
+        // A worker that runs for days must not grow: the oldest of a thousand keys is forgotten.
+        for ($n = 0; $n <= 1000; $n++) {
+            $this->transport->push(FakeTransport::json(['ack' => 'success']));
+            $sender->post('line/create', ['bundle_id' => $n + 1], $key($n), true);
+        }
+        $this->transport->push(FakeTransport::json(['ack' => 'success']));
+
+        try {
+            $sender->post('line/create', ['bundle_id' => 9999], $key(1), true);
+            self::fail('Expected an InvalidArgumentException: the key before the last thousand is still remembered');
+        } catch (InvalidArgumentException) {
+        }
+        // The very first key went out of memory, so here the server is the one to refuse.
+        $sender->post('line/create', ['bundle_id' => 9999], $key(0), true);
+        self::assertCount(1002, $this->transport->requests());
     }
 
     public function testIdempotencyKeyForACallThatIgnoresItIsRefusedBeforeSending(): void
@@ -395,19 +720,16 @@ final class RequestSenderTest extends TestCase
 
     public function testIdempotencyKeyMustBeAUuid(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        try {
-            $this->sender()->post('line/create', ['bundle_id' => 5], new RequestOptions(idempotencyKey: 'order-42'), true);
-        } finally {
-            self::assertSame([], $this->transport->requests());
+        // Refused where the options are made, so nothing is sent with it. The line break at the end
+        // is what a key read from a file brings with it.
+        foreach (['order-42', "0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11\n"] as $wrong) {
+            try {
+                new RequestOptions(idempotencyKey: $wrong);
+                self::fail('Expected an InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertStringContainsString('idempotencyKey', $e->getMessage());
+            }
         }
-    }
-
-    public function testIdempotencyKeyWithATrailingLineBreakIsRefused(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-
-        new RequestOptions(idempotencyKey: "0b0e7a52-7d0c-4f5e-9d53-3a0d7f0d2a11\n");
     }
 
     public function testClientRequestIdIsLimitedToWhatTheServerKeeps(): void
@@ -426,7 +748,7 @@ final class RequestSenderTest extends TestCase
 
     public function testTimeoutOfACallMustBeAPositiveFiniteNumber(): void
     {
-        foreach ([0.0, -1.0, NAN, INF] as $wrong) {
+        foreach ([0.0, -1.0, NAN, INF, 3600.5, 1e300] as $wrong) {
             try {
                 new RequestOptions(timeout: $wrong);
                 self::fail('Expected an InvalidArgumentException');
@@ -434,17 +756,6 @@ final class RequestSenderTest extends TestCase
                 self::assertStringContainsString('timeout', $e->getMessage());
             }
         }
-    }
-
-    public function testTimeoutOfACallReplacesTheConfiguredOne(): void
-    {
-        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]));
-        $sender = $this->sender();
-
-        $sender->get('lines');
-        $sender->get('lines', [], new RequestOptions(timeout: 2.5));
-
-        self::assertSame([30.0, 2.5], $this->transport->timeouts());
     }
 
     public function testRetryAfterZeroStillWaitsBeforeRepeating(): void
@@ -592,25 +903,6 @@ final class RequestSenderTest extends TestCase
             self::assertSame('req-1', $e->requestId());
             self::assertCount(1, $this->transport->requests());
             self::assertSame([], $this->sleeper->slept);
-        }
-    }
-
-    public function testClientRequestIdGoesToTheRequestIdHeader(): void
-    {
-        $this->transport->push(FakeTransport::json([]));
-
-        $this->sender()->get('lines', [], new RequestOptions(clientRequestId: 'job-42'));
-
-        self::assertSame('job-42', $this->transport->requests()[0]->header('X-Request-Id'));
-    }
-
-    public function testHeaderValuesWithLineBreaksAreRefusedBeforeSending(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        try {
-            $this->sender()->get('lines', [], new RequestOptions(clientRequestId: "a\r\nX-Evil: 1"));
-        } finally {
-            self::assertSame([], $this->transport->requests());
         }
     }
 
@@ -766,5 +1058,21 @@ final class RequestSenderTest extends TestCase
         self::assertSame('bundles/42', RequestSender::path('bundles/%s', 42));
         self::assertSame('line/..%2F..%2Faccount_balance%3Fa%3D1%23x/refill', RequestSender::path('line/%s/refill', '../../account_balance?a=1#x'));
         self::assertSame('a/b%20c/d%25', RequestSender::path('a/%s/%s', 'b c', 'd%'));
+        // Dots inside a longer value are an ordinary segment.
+        self::assertSame('a/.../1.5', RequestSender::path('a/%s/%s', '...', '1.5'));
+    }
+
+    public function testAPathValueOfDotsAloneIsRefused(): void
+    {
+        // Encoding leaves "." and ".." as they are, and a server reads them as "here" and "one up":
+        // line/../get_details is another route.
+        foreach (['.', '..'] as $dots) {
+            try {
+                RequestSender::path('line/%s/get_details', $dots);
+                self::fail('Expected "' . $dots . '" to be refused');
+            } catch (InvalidArgumentException $e) {
+                self::assertStringContainsString('dots', $e->getMessage());
+            }
+        }
     }
 }

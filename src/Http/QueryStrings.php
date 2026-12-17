@@ -8,15 +8,15 @@ namespace Esimba\Sdk\Http;
  * Keeps the query string of a request out of the SDK's own error messages and log records: it
  * carries what was searched for (common_filter: a name, a part of an ICCID), and a message ends up
  * in places the request itself never would. The path stays, the ICCID of a line's call in it
- * included: it names the call. The cause of an exception, kept as its previous one, has the words
- * as they were.
+ * included: it names the call. The cause of a failure, kept as its previous exception
+ * (TransportCause), has its words cut the same way.
  *
  * @internal
  */
 final class QueryStrings
 {
     /** What stands for words the rule failed on (a limit of the regex engine): they are not shown as they were. */
-    private const string UNREADABLE = '(see the previous exception)';
+    private const string UNREADABLE = '(words withheld: the query string could not be cut from them)';
 
     private function __construct()
     {

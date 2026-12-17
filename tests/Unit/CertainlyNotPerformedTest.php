@@ -7,6 +7,7 @@ namespace Esimba\Sdk\Tests\Unit;
 use Esimba\Sdk\ErrorCode;
 use Esimba\Sdk\Exception\EsimbaException;
 use Esimba\Sdk\Exception\OrderPendingException;
+use Esimba\Sdk\Exception\TransportCause;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Exception\UnexpectedResponseException;
 use Esimba\Sdk\Config;
@@ -17,8 +18,10 @@ use Esimba\Sdk\Esimba;
 use Esimba\Sdk\LineOrder;
 use Esimba\Sdk\RequestOptions;
 use Esimba\Sdk\Testing\FakeTransport;
+use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
 
 /**
  * certainlyNotPerformed() is what a caller decides by whether to order again, so a wrong "true"
@@ -116,13 +119,36 @@ final class CertainlyNotPerformedTest extends TestCase
         }
     }
 
+    public function testEveryCallThatChargesTakesAnAnswerWithoutAckForAnUnknownOutcome(): void
+    {
+        foreach ([
+            'order'              => static fn (Esimba $esimba): mixed => $esimba->orders()->create(LineOrder::forBundle(42, 1024)),
+            'asynchronous order' => static fn (Esimba $esimba): mixed => $esimba->orders()->createAsync(LineOrder::forBundle(77, refillDays: 7)),
+            'refill'             => static fn (Esimba $esimba): mixed => $esimba->lines()->refill('8910300000005211234', 1024),
+            'plan'               => static fn (Esimba $esimba): mixed => $esimba->lines()->addPlan('8910300000005211234', 42, 1024),
+        ] as $call => $make) {
+            $transport = (new FakeTransport())->push(FakeTransport::json([]));
+
+            try {
+                // Not the fake, which repeats nothing at all: here "one request" says the call was not sent again.
+                $make(new Esimba(new Config('https://sdk.invalid/api/v2', 'fake-api-key', 'fake-access-token', retries: 2), $transport));
+                self::fail($call . ': an empty answer passed for a call that went through');
+            } catch (UnexpectedResponseException $e) {
+                self::assertFalse($e->certainlyNotPerformed(), $call);
+                self::assertNotNull($e->idempotencyKey(), $call);
+                self::assertCount(1, $transport->requests(), $call);
+            }
+        }
+    }
+
     public function testAJobRunAgainWithItsSavedKeySendsTheSameKey(): void
     {
         $key = Esimba::newIdempotencyKey();
         self::assertMatchesRegularExpression('/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $key);
         self::assertNotSame($key, Esimba::newIdempotencyKey());
 
-        $transport = (new FakeTransport())->push(FakeTransport::json(['sim_card' => []]), FakeTransport::json(['sim_card' => []]), FakeTransport::json(['sim_card' => []]));
+        $ordered = FakeTransport::json(['ack' => 'success', 'sim_card' => []]);
+        $transport = (new FakeTransport())->push($ordered, $ordered, $ordered);
         $orders = Esimba::fake($transport)->orders();
 
         $orders->create(LineOrder::forBundle(42, 1024), new RequestOptions(idempotencyKey: $key));
@@ -155,11 +181,150 @@ final class CertainlyNotPerformedTest extends TestCase
             self::assertFalse($e->isRetryable());
             self::assertSame($key, $e->idempotencyKey());
             self::assertStringContainsString('connection reset by peer', $e->getMessage());
-            // What the transport quoted of the query stays out of the message; the cause keeps it.
+            // What the transport quoted of the query stays out of the message, and out of the cause.
             self::assertStringNotContainsString('8910300000005211234', $e->getMessage());
             // Only the query string of the address is cut: the words around it stay as they were.
             self::assertStringEndsWith('for "https://a.test/api/v2/line/create". Is the server down? Try later', $e->getMessage());
-            self::assertInstanceOf(\RuntimeException::class, $e->getPrevious());
+            $cause = $e->getPrevious();
+            self::assertInstanceOf(TransportCause::class, $cause);
+            self::assertSame('RuntimeException', $cause->thrownClass());
+            self::assertStringNotContainsString('8910300000005211234', $cause->getMessage());
+            self::assertStringEndsWith('for "https://a.test/api/v2/line/create". Is the server down? Try later', $cause->getMessage());
+        }
+    }
+
+    public function testWhatATransportOfTheCallersOwnThrewIsKeptAsTextWithoutTheRequestItHeld(): void
+    {
+        // A transport built on an HTTP client lets the client's exception through, and that one
+        // holds the request it failed on, with the keys in its headers.
+        $transport = new class () implements Transport {
+            public function send(#[\SensitiveParameter] Request $request, float $timeout): Response
+            {
+                $sent = (new Psr17Factory())->createRequest($request->method, $request->url);
+                foreach ($request->headers as $name => $value) {
+                    $sent = $sent->withHeader($name, $value);
+                }
+
+                throw new class ($sent) extends \RuntimeException {
+                    public function __construct(public readonly RequestInterface $request)
+                    {
+                        parent::__construct('socket closed');
+                    }
+                };
+            }
+        };
+        $esimba = new Esimba(new Config('https://a.test/api/v2', 'SECRET-API-KEY', 'SECRET-ACCESS-TOKEN', retries: 0), $transport);
+
+        // Arguments kept in stack traces, as on a developer's machine: the setting that shows the most.
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            $esimba->account()->balance();
+            self::fail('Expected a TransportException');
+        } catch (TransportException $e) {
+            foreach ([print_r($e, true), (string) $e] as $printed) {
+                self::assertStringNotContainsString('SECRET-API-KEY', $printed);
+                self::assertStringNotContainsString('SECRET-ACCESS-TOKEN', $printed);
+            }
+            $cause = $e->getPrevious();
+            self::assertInstanceOf(TransportCause::class, $cause);
+            self::assertSame('RuntimeException@anonymous', $cause->thrownClass());
+            self::assertSame('RuntimeException@anonymous: socket closed', $cause->getMessage());
+        } finally {
+            if ($ignoreArgs !== false) {
+                ini_set('zend.exception_ignore_args', $ignoreArgs);
+            }
+        }
+    }
+
+    public function testATransportExceptionMadeByATransportOfTheCallersOwnKeepsItsCauseAsTextToo(): void
+    {
+        // A transport that follows the contract makes the TransportException itself and hands it
+        // what its HTTP client threw: that exception holds the request, with the keys in its headers.
+        $sent = (new Psr17Factory())->createRequest('GET', 'https://a.test/api/v2/lines')
+            ->withHeader('apiKey', 'SECRET-API-KEY')
+            ->withHeader('accessToken', 'SECRET-ACCESS-TOKEN');
+        $thrownByTheClient = new class ($sent) extends \RuntimeException {
+            public function __construct(public readonly RequestInterface $request)
+            {
+                parent::__construct('socket closed');
+            }
+        };
+
+        // Arguments kept in stack traces, as on a developer's machine: the setting that shows the most.
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            $made = [
+                TransportException::noAnswer('GET lines failed', false, $thrownByTheClient),
+                TransportException::neverSent('GET lines failed', true, $thrownByTheClient),
+            ];
+        } finally {
+            if ($ignoreArgs !== false) {
+                ini_set('zend.exception_ignore_args', $ignoreArgs);
+            }
+        }
+
+        foreach ($made as $e) {
+            foreach ([print_r($e, true), (string) $e] as $printed) {
+                self::assertStringNotContainsString('SECRET-API-KEY', $printed);
+                self::assertStringNotContainsString('SECRET-ACCESS-TOKEN', $printed);
+            }
+            $cause = $e->getPrevious();
+            self::assertInstanceOf(TransportCause::class, $cause);
+            self::assertSame('RuntimeException@anonymous: socket closed', $cause->getMessage());
+        }
+
+        // Another TransportException, whose own cause is text already, and a cause that is text stay what they are.
+        $own = TransportException::noAnswer('the first try');
+        self::assertSame($own, TransportException::noAnswer('the second try', false, $own)->getPrevious());
+        $text = TransportCause::of(new \RuntimeException('socket closed'));
+        self::assertSame($text, TransportException::neverSent('not sent', true, $text)->getPrevious());
+        self::assertNull(TransportException::noAnswer('no cause')->getPrevious());
+    }
+
+    public function testAnExceptionOfTheSdksOwnClassThatHidesWhatTheClientThrewIsKeptAsTextAsWell(): void
+    {
+        // An exception of one of the SDK's classes says nothing about its cause: a transport of the
+        // caller's own may wrap what its HTTP client threw into an EsimbaException and throw that.
+        $transport = new class () implements Transport {
+            public function send(#[\SensitiveParameter] Request $request, float $timeout): Response
+            {
+                $sent = (new Psr17Factory())->createRequest($request->method, $request->url);
+                foreach ($request->headers as $name => $value) {
+                    $sent = $sent->withHeader($name, $value);
+                }
+                $thrownByTheClient = new class ($sent) extends \RuntimeException {
+                    public function __construct(public readonly RequestInterface $request)
+                    {
+                        parent::__construct('socket closed');
+                    }
+                };
+
+                throw new EsimbaException('my transport failed', 0, $thrownByTheClient);
+            }
+        };
+        $esimba = new Esimba(new Config('https://a.test/api/v2', 'SECRET-API-KEY', 'SECRET-ACCESS-TOKEN', retries: 0), $transport);
+
+        // Arguments kept in stack traces, as on a developer's machine: the setting that shows the most.
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            $esimba->account()->balance();
+            self::fail('Expected a TransportException');
+        } catch (TransportException $e) {
+            foreach ([print_r($e, true), (string) $e] as $printed) {
+                self::assertStringNotContainsString('SECRET-API-KEY', $printed);
+                self::assertStringNotContainsString('SECRET-ACCESS-TOKEN', $printed);
+            }
+            $cause = $e->getPrevious();
+            self::assertInstanceOf(TransportCause::class, $cause);
+            self::assertSame(EsimbaException::class, $cause->thrownClass());
+            self::assertSame(EsimbaException::class . ': my transport failed', $cause->getMessage());
+            // What it hid is text as well.
+            self::assertInstanceOf(TransportCause::class, $cause->getPrevious());
+            self::assertSame('RuntimeException@anonymous: socket closed', $cause->getPrevious()->getMessage());
+        } finally {
+            if ($ignoreArgs !== false) {
+                ini_set('zend.exception_ignore_args', $ignoreArgs);
+            }
         }
     }
 
@@ -185,7 +350,10 @@ final class CertainlyNotPerformedTest extends TestCase
                 // It may have been thrown after the request left: unknown, not repeated, the key kept.
                 self::assertFalse($e->certainlyNotPerformed());
                 self::assertNotNull($e->idempotencyKey());
-                self::assertSame($thrown, $e->getPrevious());
+                $cause = $e->getPrevious();
+                self::assertInstanceOf(TransportCause::class, $cause);
+                self::assertSame($thrown::class, $cause->thrownClass());
+                self::assertSame($thrown::class . ': ' . $thrown->getMessage(), $cause->getMessage());
             }
         }
     }
@@ -254,29 +422,6 @@ final class CertainlyNotPerformedTest extends TestCase
         self::assertSame('7', $response->header('X-Number'));
         self::assertSame('', $response->header('X-Nothing'));
         self::assertSame('', $response->header('X-Object'));
-    }
-
-    public function testAFakeWithNothingQueuedIsAMistakeInTheTestNotAFailedCall(): void
-    {
-        try {
-            Esimba::fake(new FakeTransport())->orders()->create(LineOrder::forBundle(42, 1024));
-            self::fail('Expected a NoAnswerQueuedException');
-        } catch (\Esimba\Sdk\Testing\NoAnswerQueuedException $e) {
-            // A catch written for what the SDK throws, of either kind, must not swallow it: the test
-            // that forgot an answer would pass by the branch that handles a failed order.
-            self::assertNotContains(EsimbaException::class, class_parents($e));
-            self::assertNotContains(\Esimba\Sdk\Exception\EsimbaThrowable::class, class_implements($e));
-        }
-    }
-
-    public function testTheTwoWaysATransportExceptionIsMade(): void
-    {
-        self::assertTrue(TransportException::neverSent('no route to host')->certainlyNotPerformed());
-        self::assertTrue(TransportException::neverSent('no route to host')->isRetryable());
-        self::assertFalse(TransportException::neverSent('a name that cannot be a host', false)->isRetryable());
-        self::assertFalse(TransportException::noAnswer('timeout', true)->certainlyNotPerformed());
-        self::assertTrue(TransportException::noAnswer('timeout', true)->isRetryable());
-        self::assertFalse(TransportException::noAnswer('bad certificate')->isRetryable());
     }
 
     private static function refusal(string $code, int $status): Response

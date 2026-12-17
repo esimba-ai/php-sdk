@@ -32,7 +32,8 @@ final class RecordPages
         for ($page = $startPage; ; $page++) {
             $response = $fetch($page);
 
-            $list = $response[$listKey];
+            // Asked about, not read: an answer without the list must end as the error below, not as a warning.
+            $list = $response[$listKey] ?? null;
             $records = is_array($list) ? ($list[$recordsKey] ?? null) : null;
             if (! is_array($list) || ! is_array($records)) {
                 throw self::unexpected($response, 'without a page of records in "' . $listKey . '"');

@@ -17,8 +17,14 @@ use Esimba\Sdk\RequestOptions;
 $esimba ??= require __DIR__ . '/bootstrap.php';
 /** @var string $iccid */
 $iccid ??= (string) ($argv[1] ?? '');
-/** @var int $megabytes */
-$megabytes ??= (int) ($argv[2] ?? 1024);
+// An amount that is not a whole number must not be read as one: "100mb" would refill 100 megabytes.
+/** @var int|null $megabytes */
+$megabytes ??= filter_var($argv[2] ?? 1024, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
+if ($megabytes === null) {
+    echo "The megabytes must be a whole number\n";
+
+    return;
+}
 
 // A read charges nothing, so its refusal is final and may be told by its class.
 try {
@@ -40,7 +46,7 @@ try {
 echo 'Available refills: ', json_encode($refills->toArray()), "\n";
 
 // One key for one refill of one line, saved before the call. Never the same key for two lines:
-// the server would answer the second with the result of the first and refill nothing.
+// the server refuses the second with idempotency_key_mismatch and refills nothing.
 $key = Esimba::newIdempotencyKey();
 
 try {

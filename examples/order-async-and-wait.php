@@ -17,10 +17,16 @@ use Esimba\Sdk\RequestOptions;
 
 /** @var Esimba $esimba */
 $esimba ??= require __DIR__ . '/bootstrap.php';
-/** @var int $bundleId */
-$bundleId ??= (int) ($argv[1] ?? 0);
-/** @var int $days */
-$days ??= (int) ($argv[2] ?? 7);
+// An argument that is not a whole number must not be read as one: "37x" would order bundle 37.
+/** @var int|null $bundleId */
+$bundleId ??= filter_var($argv[1] ?? 0, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
+/** @var int|null $days */
+$days ??= filter_var($argv[2] ?? 7, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
+if ($bundleId === null || $days === null) {
+    echo "The bundle id and the days must be whole numbers\n";
+
+    return;
+}
 
 // One key for one order, saved with your record of the order before the call.
 $key = Esimba::newIdempotencyKey();

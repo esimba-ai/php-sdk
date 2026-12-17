@@ -46,6 +46,9 @@ final class BundlesService
     /**
      * Bundles of one kind. `GET /bundles/{type}`
      *
+     * The prices here are retail prices: what your own customers pay by the retail price list of
+     * your account, not what the account is charged. list() and get() give the prices charged.
+     *
      * @throws InvalidArgumentException when an argument is wrong; nothing is sent
      * @throws EsimbaException          when the call fails
      */
@@ -58,7 +61,8 @@ final class BundlesService
      * One bundle with its networks and refills. `GET /bundles/{id}`
      *
      * For a bundle the server has no details for (the flexible unlimited kind) the answer is
-     * HTTP 204 without a body: httpStatus() is 204 and `['bundle']` is null.
+     * HTTP 204 without a body: httpStatus() is 204 and the answer has no `bundle` in it. Ask with
+     * `$answer['bundle'] ?? null`: reading a field that is not there warns.
      *
      * @throws InvalidArgumentException when an argument is wrong; nothing is sent
      * @throws EsimbaException          when the call fails

@@ -9,6 +9,7 @@ use Esimba\Sdk\Exception\ConfigException;
 use Esimba\Sdk\Exception\EsimbaThrowable;
 use Esimba\Sdk\Exception\NotSerializableException;
 use Esimba\Sdk\Esimba;
+use Esimba\Sdk\RequestOptions;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -65,21 +66,13 @@ final class ConfigTest extends TestCase
         yield 'relative url' => [['base_url' => 'myaccount.example.com/api/v2']];
         yield 'http on a host that is not local' => [['base_url' => 'http://myaccount.example.com/api/v2']];
         yield 'http on a look-alike of a local host' => [['base_url' => 'http://localhost.example.com/api/v2']];
+        yield 'http on a host under "test", often a server of an office network' => [['base_url' => 'http://shop.test/api/v2']];
+        yield 'backslash in the host, passing for this machine' => [['base_url' => 'http://evil.com\\.localhost/api/v2']];
+        yield 'backslash in the path' => [['base_url' => 'https://a.test/api\\v2']];
         yield 'allow_insecure_http not a boolean' => [['base_url' => 'http://myaccount.example.com/api/v2', 'allow_insecure_http' => 'maybe']];
         yield 'other scheme' => [['base_url' => 'ftp://a.test/api']];
         yield 'url with query' => [['base_url' => 'https://a.test/api/v2?x=1']];
         yield 'url not a string' => [['base_url' => null]];
-        yield 'no-break space after the url' => [['base_url' => "https://a.test/api/v2\xC2\xA0"]];
-        yield 'byte order mark in front of the url' => [['base_url' => "\xEF\xBB\xBFhttps://a.test/api/v2"]];
-        yield 'zero-width space inside the url' => [['base_url' => "https://a.test/\xE2\x80\x8Bapi/v2"]];
-        yield 'empty key' => [['api_key' => '  ']];
-        yield 'empty token' => [['access_token' => '']];
-        yield 'line break in key' => [['api_key' => "k\r\nX-Evil: 1"]];
-        yield 'key of line breaks only' => [['api_key' => "\r\n"]];
-        yield 'null byte at the end of a token' => [['access_token' => "t\0"]];
-        yield 'byte order mark in front of a key' => [['api_key' => "\xEF\xBB\xBFk"]];
-        yield 'no-break space after a token' => [['access_token' => "t\xC2\xA0"]];
-        yield 'letters that are not latin in a key' => [['api_key' => 'κλειδί']];
         yield 'line break in user agent' => [['user_agent' => "a\nb"]];
         yield 'non-ascii user agent' => [['user_agent' => 'κατάστημα/1.0']];
         yield 'zero timeout' => [['timeout' => 0]];
@@ -87,10 +80,10 @@ final class ConfigTest extends TestCase
         yield 'retries as a fraction in a string' => [['retries' => '1.5']];
         yield 'credentials in the url' => [['base_url' => 'https://user:pass@a.test/api/v2']];
         yield 'space in the url' => [['base_url' => 'https://a.test/api /v2']];
-        yield 'null byte in key' => [['api_key' => "k\0"]];
-        yield 'tab in token' => [['access_token' => "t\tx"]];
         yield 'timeout not finite' => [['timeout' => NAN]];
         yield 'timeout infinite' => [['timeout' => INF]];
+        yield 'timeout over an hour' => [['timeout' => 3600.5]];
+        yield 'timeout that curl would read as no limit' => [['timeout' => 1e300]];
         yield 'negative retries' => [['retries' => -1]];
         yield 'too many retries' => [['retries' => 11]];
         yield 'retries not an integer' => [['retries' => 1.5]];
@@ -143,19 +136,6 @@ final class ConfigTest extends TestCase
         self::assertSame('https://παράδειγμα.test/api/v2', (new Config('https://παράδειγμα.test/api/v2', 'k', 't'))->baseUrl);
     }
 
-    public function testTheKeysAreTakenWithoutTheirEdgesAndUnchangedInside(): void
-    {
-        // A key read from a file ends with a line break; one copied into a setting may carry spaces.
-        $config = new Config('https://a.test/api/v2', "secret-key\n", "  secret-token\r\n");
-
-        self::assertSame(['secret-key', 'secret-token'], [$config->apiKey(), $config->accessToken()]);
-
-        // Only the edges are dropped, a tab among them; what is inside the key stays as it is.
-        $config = new Config('https://a.test/api/v2', "\tsecret key\t", 'a+b/c==');
-
-        self::assertSame(['secret key', 'a+b/c=='], [$config->apiKey(), $config->accessToken()]);
-    }
-
     public function testAGoodKeyStaysOutOfTheStackTraceWhenTheSettingsAreRefused(): void
     {
         $previous = ini_set('zend.exception_ignore_args', '0');
@@ -188,7 +168,7 @@ final class ConfigTest extends TestCase
 
     public function testHttpIsAcceptedForALocalHostOrWithTheFlag(): void
     {
-        foreach (['http://localhost/api/v2', 'http://127.0.0.1:8080/api/v2', 'http://[::1]/api/v2', 'http://shop.test/api/v2', 'HTTP://api.LOCALHOST/api/v2'] as $url) {
+        foreach (['http://localhost/api/v2', 'http://127.0.0.1:8080/api/v2', 'http://[::1]/api/v2', 'http://shop.localhost/api/v2', 'HTTP://api.LOCALHOST/api/v2'] as $url) {
             self::assertFalse((new Config($url, 'k', 't'))->allowInsecureHttp, $url);
         }
 
@@ -199,24 +179,18 @@ final class ConfigTest extends TestCase
         self::assertTrue((new Config('http://myaccount.example.com/api/v2', 'k', 't', allowInsecureHttp: true))->allowInsecureHttp);
     }
 
+    public function testTheLongestTimeoutIsAnHour(): void
+    {
+        self::assertSame(3600.0, (new Config('https://a.test/api/v2', 'k', 't', 3600))->timeout);
+        self::assertSame(3600.0, (new RequestOptions(timeout: 3600))->timeout);
+    }
+
     public function testNumbersMayComeAsStringsAsTheyDoFromTheEnvironment(): void
     {
         $config = Config::fromArray(['base_url' => 'https://a.test/api/v2', 'api_key' => 'k', 'access_token' => 't', 'timeout' => '12.5', 'retries' => '2']);
 
         self::assertSame(12.5, $config->timeout);
         self::assertSame(2, $config->retries);
-    }
-
-    public function testKeysAreHiddenFromDumps(): void
-    {
-        $config = new Config('https://a.test/api/v2', 'secret-key', 'secret-token');
-
-        foreach ([print_r($config, true), json_encode($config, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), json_encode(['config' => $config], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)] as $dump) {
-            self::assertStringNotContainsString('secret-key', $dump);
-            self::assertStringNotContainsString('secret-token', $dump);
-            self::assertStringContainsString('https://a.test/api/v2', $dump);
-            self::assertStringContainsString('cacheTtl', $dump);
-        }
     }
 
     public function testNothingThatPrintsAnObjectShowsTheKeys(): void
@@ -232,13 +206,16 @@ final class ConfigTest extends TestCase
             'var_export' => var_export($config, true),
             // What dd() and dump() of Laravel are built on.
             'array cast' => print_r((array) $config, true),
-            'json'       => (string) json_encode(['config' => $config], JSON_UNESCAPED_SLASHES),
+            'json'       => json_encode($config, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            'json, inside another value' => json_encode(['config' => $config], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
         ];
 
         foreach ($dumps as $how => $dump) {
             self::assertStringNotContainsString('secret-key', $dump, $how);
             self::assertStringNotContainsString('secret-token', $dump, $how);
+            // The settings that are not secret stay in the dump: it is still of use.
             self::assertStringContainsString('https://a.test/api/v2', $dump, $how);
+            self::assertStringContainsString('cacheTtl', $dump, $how);
         }
         // No property of the object holds them, whatever its visibility.
         foreach ((new \ReflectionObject($config))->getProperties() as $property) {

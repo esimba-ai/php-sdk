@@ -12,6 +12,16 @@ use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Esimba;
 use Esimba\Sdk\Testing\FakeTransport;
 
+// A script for the command line. It sends nothing and needs no keys, but the examples come with
+// the package, and where the vendor folder can be reached from the web one opened by its address
+// does not run, the same as the examples that order.
+if (! in_array(PHP_SAPI, ['cli', 'phpdbg'], true)) {
+    http_response_code(404);
+    echo "The examples run from the command line.\n";
+
+    return;
+}
+
 // The SDK's own checkout, or the SDK installed as a package of your project.
 foreach ([dirname(__DIR__) . '/vendor/autoload.php', dirname(__DIR__, 3) . '/autoload.php'] as $autoload) {
     if (is_file($autoload)) {

@@ -11,7 +11,9 @@ final readonly class WebhookEvent
 {
     /**
      * @param string|null             $id        the id of the event. A delivery that is tried again carries the same id:
-     *                                           remember the ids you have handled and drop the ones you meet again
+     *                                           remember the ids you have handled and drop the ones you meet again.
+     *                                           Null from a server that sends none; a repeat then comes with the same
+     *                                           bytes, and the hash of the raw body serves as the id
      * @param string                  $type      one of EventType::*, or a newer kind as the server names it
      * @param \DateTimeImmutable      $timestamp when the server made the event
      * @param array<array-key, mixed> $data      the `data` field: the line, the bundle, the payment

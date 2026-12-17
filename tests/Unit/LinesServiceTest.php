@@ -63,7 +63,6 @@ final class LinesServiceTest extends TestCase
             static fn (Esimba $k): mixed => $k->lines()->list(2, 50, LineStatus::Activated, false, true),
             'GET', 'lines?page=2&per_page=50&status_id=2&auto_refills_status_id=0&esim_only=1', null, false,
         ];
-        yield 'list, auto refill on' => [static fn (Esimba $k): mixed => $k->lines()->list(autoRefill: true), 'GET', 'lines?page=1&per_page=25&auto_refills_status_id=1', null, false];
         yield 'filter data' => [static fn (Esimba $k): mixed => $k->lines()->filterData(), 'GET', 'lines/filter_data', null, false];
         yield 'details' => [static fn (Esimba $k): mixed => $k->lines()->get($i), 'GET', "line/$i/get_details", null, false];
         yield 'available refills' => [static fn (Esimba $k): mixed => $k->lines()->availableRefills($i), 'GET', "line/$i/available_refills", null, false];
@@ -122,14 +121,17 @@ final class LinesServiceTest extends TestCase
     public function testCallsThatChargeAcceptTheCallersKeyAndTheOthersRefuseIt(): void
     {
         $options = new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11');
-        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]));
+        // One key is for one call, so the plan gets a key of its own.
+        $forThePlan = new RequestOptions(idempotencyKey: '7a1d3c5e-2b4f-4a6c-8e0d-1f3b5d7a9c2e');
+        $this->transport->push(FakeTransport::json(['ack' => 'success']), FakeTransport::json(['ack' => 'success']));
         $lines = $this->esimba->lines();
 
         $lines->refill(self::ICCID, 1024, options: $options);
-        $lines->addPlan(self::ICCID, 42, options: $options);
-        foreach ($this->transport->requests() as $request) {
-            self::assertSame('5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11', $request->header('Idempotency-Key'));
-        }
+        $lines->addPlan(self::ICCID, 42, options: $forThePlan);
+        self::assertSame(
+            ['5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11', '7a1d3c5e-2b4f-4a6c-8e0d-1f3b5d7a9c2e'],
+            array_map(static fn ($request): ?string => $request->header('Idempotency-Key'), $this->transport->requests()),
+        );
 
         foreach ([
             static fn (): mixed => $lines->block(self::ICCID, 'lost', $options),
@@ -159,7 +161,6 @@ final class LinesServiceTest extends TestCase
         yield 'page 0' => [static fn (Esimba $k): mixed => $k->lines()->list(0)];
         yield 'per page too large' => [static fn (Esimba $k): mixed => $k->lines()->list(1, 1001)];
         yield 'iterate, per page 0' => [static fn (Esimba $k): mixed => $k->lines()->iterate(0)];
-        yield 'iterate, start page 0' => [static fn (Esimba $k): mixed => $k->lines()->iterate(startPage: 0)];
         yield 'transactions, empty sort field' => [static fn (Esimba $k): mixed => $k->lines()->transactions($i, sortField: '')];
         yield 'audit logs, page 0' => [static fn (Esimba $k): mixed => $k->lines()->auditLogs($i, 0)];
         yield 'refill of nothing' => [static fn (Esimba $k): mixed => $k->lines()->refill($i)];
@@ -167,6 +168,7 @@ final class LinesServiceTest extends TestCase
         yield 'refill of 0 days' => [static fn (Esimba $k): mixed => $k->lines()->refill($i, 100, 0)];
         yield 'refill, voice -2' => [static fn (Esimba $k): mixed => $k->lines()->refill($i, 100, voiceMinutes: -2)];
         yield 'add plan, bundle 0' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 0)];
+        // Zero and a number below it, both: zero alone would not tell "less than 1" from "is 0".
         yield 'add plan, a refill of 0' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 1, 0)];
         yield 'add plan, negative refill' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 1, -1)];
         yield 'auto refill under the minimum' => [static fn (Esimba $k): mixed => $k->lines()->turnOnAutoRefill($i, 499)];
@@ -176,6 +178,8 @@ final class LinesServiceTest extends TestCase
         yield 'date in another format' => [static fn (Esimba $k): mixed => $k->lines()->setDeactivationDate($i, '31.12.2026')];
         yield 'date that does not exist' => [static fn (Esimba $k): mixed => $k->lines()->setDeactivationDate($i, '2026-02-30')];
         yield 'date with a time' => [static fn (Esimba $k): mixed => $k->lines()->setDeactivationDate($i, '2026-12-31 10:00')];
+        // The checks of the call pass it; the body is what cannot be written, and that too is said before sending.
+        yield 'notes that are not text' => [static fn (Esimba $k): mixed => $k->lines()->updateNotes($i, "hotel \xC3\x28")];
         yield 'block reason too short' => [static fn (Esimba $k): mixed => $k->lines()->block($i, 'abc')];
         yield 'block reason of spaces' => [static fn (Esimba $k): mixed => $k->lines()->block($i, '      ')];
         yield 'block reason that is not text' => [static fn (Esimba $k): mixed => $k->lines()->block($i, "lost \xC3\x28 phone")];

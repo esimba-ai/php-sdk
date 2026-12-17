@@ -62,7 +62,7 @@ final class QueryStringsTest extends TestCase
         }
 
         self::assertStringNotContainsString('8910300000005211234', $result);
-        self::assertSame('(see the previous exception)', $result);
+        self::assertSame('(words withheld: the query string could not be cut from them)', $result);
     }
 
     public function testALongTextFullOfQuestionMarksDoesNotStallTheCall(): void

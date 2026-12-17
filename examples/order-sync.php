@@ -18,10 +18,17 @@ use Esimba\Sdk\RequestOptions;
 
 /** @var Esimba $esimba */
 $esimba ??= require __DIR__ . '/bootstrap.php';
-/** @var int $bundleId */
-$bundleId ??= (int) ($argv[1] ?? 0);
-/** @var int $megabytes */
-$megabytes ??= (int) ($argv[2] ?? 1024);
+// An argument that is not a whole number must not be read as one: "2x", a slip of the hand for
+// "24", would order bundle 2 and charge the account.
+/** @var int|null $bundleId */
+$bundleId ??= filter_var($argv[1] ?? 0, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
+/** @var int|null $megabytes */
+$megabytes ??= filter_var($argv[2] ?? 1024, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
+if ($bundleId === null || $megabytes === null) {
+    echo "The bundle id and the megabytes must be whole numbers\n";
+
+    return;
+}
 
 // One key for one order. In your application make it when the customer pays and save it with your
 // record of the order BEFORE the call: a job that is run again then repeats the same order instead

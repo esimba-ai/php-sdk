@@ -15,7 +15,9 @@ use Psr\Http\Message\StreamFactoryInterface;
  *
  * PSR-18 has no per-request timeout, so the SDK's timeout is not applied here:
  * set it on the client you pass in. Turn redirects off in that client too: the keys travel in
- * request headers and must not follow a redirect to another host.
+ * request headers, and a client that follows a redirect carries them to whatever host it names.
+ * Guzzle follows none through PSR-18; Symfony's client does, unless it is made with
+ * `HttpClient::create(['max_redirects' => 0])`.
  *
  * Give the client at least 90 seconds: that is how long the SDK waits for an order or a refill.
  * PSR-18 does not tell a connection that was never made from one that broke half-way, so the SDK
@@ -60,6 +62,8 @@ final class Psr18Transport implements Transport
             // may pass on another try; anything else would fail the same way again.
             // The client's own words may quote the address in full: the query string is cut from them too.
             // A client says too little to tell a request never sent from one sent and unanswered.
+            // TransportException keeps the cause as text, not as the client's exception: that one
+            // holds the request with the keys in its headers, by PSR-18 and in its stack trace.
             throw TransportException::noAnswer(
                 sprintf('%s %s failed: %s', $request->method, QueryStrings::cutFromUrl($request->url), QueryStrings::cutFromText($e->getMessage())),
                 $e instanceof NetworkExceptionInterface,

@@ -83,9 +83,10 @@ final class Esimba
      * failed half-way, or one still running after about half a minute, is carried out again, and
      * the server remembers a key for 24 hours only. So after a failure look at
      * `$e->certainlyNotPerformed()` and, when it is false, at the account's lines and transactions
-     * before running the job again. One key is for one order, or for one refill of one line; the
-     * server tells keys apart by the kind of call, not by the line, so a key used again for another
-     * line answers with the first line's result.
+     * before running the job again. One key is for one order, or for one refill of one line. This
+     * object refuses a key it has already sent with another call. It cannot know what another
+     * process sent: there the server, which tells keys apart by the kind of call, refuses a key
+     * that already went through with another line or another body (idempotency_key_mismatch).
      */
     public static function newIdempotencyKey(): string
     {

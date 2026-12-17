@@ -39,13 +39,17 @@ final class Config implements \JsonSerializable
      */
     private const string CANNOT_BE_SEEN = '/\xC2\xA0|\xEF\xBB\xBF|\xE2\x80[\x8B-\x8D]|\xE2\x81\xA0/';
 
+    /** Seconds. RequestOptions holds the timeout of one call to the same limit. */
+    private const int LONGEST_TIMEOUT = 3600;
+
     /**
      * @param string      $baseUrl         API root including the version, e.g. https://myaccount.esimba.ai/api/v2
      * @param string      $apiKey          the API key of the account, printable ASCII; spaces and line breaks
      *                                     around it are dropped
      * @param string      $accessToken     the access token of the account, printable ASCII; spaces and line
      *                                     breaks around it are dropped
-     * @param float       $timeout         seconds one request may take
+     * @param float       $timeout         seconds one try of a request may take, up to 3600; a request that
+     *                                     is tried again takes longer
      * @param int         $retries         how many times a failed request is repeated (0 turns retries off)
      * @param string|null $userAgent       your application's name, put in front of the SDK's own User-Agent
      * @param bool        $autoIdempotency generate an Idempotency-Key for orders and refills when none is given
@@ -86,7 +90,9 @@ final class Config implements \JsonSerializable
             || isset($parts['fragment'])
             || isset($parts['user'])
             || isset($parts['pass'])
-            || preg_match('/[\x00-\x20\x7F]/', $baseUrl) === 1
+            // A backslash has no place in an address. A host such as "evil.com\.localhost" would pass
+            // for this machine below, and clients do not agree on where such an address leads.
+            || preg_match('/[\x00-\x20\x7F\\\\]/', $baseUrl) === 1
         ) {
             throw new ConfigException('base_url must be an absolute http(s) URL without credentials or a query string, e.g. https://<your-account-host>/api/v2');
         }
@@ -115,8 +121,10 @@ final class Config implements \JsonSerializable
         if ($userAgent !== null && preg_match('/\A[\x20-\x7E]*\z/', $userAgent) !== 1) {
             throw new ConfigException('user_agent must consist of printable ASCII characters');
         }
-        if (! is_finite($timeout) || $timeout <= 0) {
-            throw new ConfigException('timeout must be a finite number greater than zero');
+        if (! is_finite($timeout) || $timeout <= 0 || $timeout > self::LONGEST_TIMEOUT) {
+            // A number far too large does not mean "wait long": in curl's milliseconds it turns into no
+            // limit at all, or into a negative one.
+            throw new ConfigException(sprintf('timeout must be a number of seconds greater than zero and not more than %d', self::LONGEST_TIMEOUT));
         }
         if ($retries < 0 || $retries > 10) {
             throw new ConfigException('retries must be between 0 and 10');
@@ -257,13 +265,16 @@ final class Config implements \JsonSerializable
         return $keys[$index];
     }
 
-    /** A host on this machine: nothing sent to it leaves the machine. */
+    /**
+     * A host on this machine: nothing sent to it leaves the machine. Names under "localhost" must
+     * lead here by the rules of names on the internet; names under "test" need not, and are often
+     * given to a server in an office network, where the keys would travel as plain text.
+     */
     private static function isLocalHost(string $host): bool
     {
         $host = strtolower($host);
 
         return in_array($host, ['localhost', '127.0.0.1', '[::1]'], true)
-            || str_ends_with($host, '.localhost')
-            || str_ends_with($host, '.test');
+            || str_ends_with($host, '.localhost');
     }
 }

@@ -1,37 +1,50 @@
 # Changelog
 
-What changed in each version of the SDK. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-the version numbers follow the rules in the [README](README.md#versions): an update inside 1.x
-breaks nothing.
+All notable changes to the SDK are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the rules in the
+[README](README.md#versioning): an update within 1.x does not break your code.
 
 ## 1.0.0 (not released yet)
 
-The first version. It covers the partner API v2 as its documentation describes it.
+The first release. It covers the Partner API v2 as described in the API documentation.
 
 ### Added
 
-- **The catalogue** (`bundles()`): bundles as a list, by type and one by id; countries, regions,
-  network providers, product types and devices that take an eSIM. Kept in a PSR-16 cache when you
-  give one.
-- **The account** (`account()`): the balance and the transactions, page by page or in one loop.
-- **Lines** (`lines()`): the list with its filters, the details of a line, its refills,
-  transactions and audit log; refill, adding a plan, automatic refill on and off, notes, the
+- **Catalogue** (`bundles()`): list bundles, filter them by type or get one by ID; countries,
+  regions, network providers, product types and eSIM-capable devices. Responses are stored in a
+  PSR-16 cache when you provide one.
+- **Account** (`account()`): the balance and the transactions, one page at a time or as a single
+  iterator over all pages.
+- **Lines** (`lines()`): the list with filters, line details, available refills, transactions and
+  the audit log; refill, add a plan, turn auto-refill on and off, update notes, set the
   deactivation date, block and restore.
-- **Orders** (`orders()`): a line ordered at once or asynchronously, the state of an asynchronous
-  order and the wait for it. An order the server has given up (`failed`) is told apart from one
-  still being processed: `OrderFailedException` and `OrderPendingException`.
-- **Refunds** (`refunds()`) and the sandbox call that imitates usage (`sandbox()`).
-- **Webhooks** (`Webhooks::verify()`): the check of the signature and of the age of an event, with
-  several keys accepted while a key is being changed.
-- **Protection against a double charge**: every call that charges carries an `Idempotency-Key`,
-  waits at least 90 seconds and is sent again only when the first try certainly did not start;
-  `certainlyNotPerformed()` and `idempotencyKey()` on every failed call.
-- **Errors by what you can do about them**: a class for each group of error codes, the code, the
-  request id and the details of a refusal; a new code on the server does not break an older SDK.
-- **Retries** after the request limit, by the time the server names, 15 seconds at most. Reads are
-  also sent again after a timeout or a failure of the server; writes are not.
-- **API keys that stay out of dumps, logs and stack traces**; a `Config` that cannot be serialized.
-- **A choice of HTTP client**: curl by default, any PSR-18 client through `Psr18Transport`, or a
-  transport of your own; a PSR-3 logger with one record per try of a request.
-- **Tests without the network**: `Esimba::fake()` with a `FakeTransport` of queued answers.
-- Examples that run as they are, in the `examples` folder.
+- **Orders** (`orders()`): order a line synchronously or asynchronously, check the status of an
+  asynchronous order and wait for it to complete. An order the server has given up on (`failed`)
+  is distinguished from one that is still being processed: `OrderFailedException` and
+  `OrderPendingException`.
+- **Refunds** (`refunds()`) and the sandbox request that simulates usage (`sandbox()`).
+- **Webhooks** (`Webhooks::verify()`): signature verification and an age check for each event (two
+  hours by default, so a delivery retried an hour later is still accepted), with several keys
+  accepted during a key rotation. The example webhook handler processes each event once.
+- **Protection against double charges**: every request that charges your account carries an
+  `Idempotency-Key`, waits at least 90 seconds and is retried only when the first attempt was
+  definitely not processed. Its response counts as a success only when it contains
+  `"ack": "success"`. Every failed request provides `certainlyNotPerformed()` and
+  `idempotencyKey()`. Your own idempotency key is rejected before sending if it was already used
+  for a different request (another line, another amount).
+- **Responses as the server sent them** (`ApiResponse`), read like an array. Reading a field that
+  is not in the response returns `null` and triggers a warning, as with a PHP array, so a
+  misspelled name is not mistaken for data.
+- **Errors grouped by what you can do about them**: an exception class for each group of error
+  codes, with the code, the request ID and the error details. A new error code on the server does
+  not break an older SDK.
+- **Retries** after a rate limit, using the delay the server specifies, up to 15 seconds. Reads
+  are also retried after a timeout or a server error. Writes are not.
+- **API keys kept out of dumps, logs and stack traces**, including when your own HTTP client
+  fails: what it threw is stored as text (`TransportCause`), not as the exception that holds the
+  request. A `Config` cannot be serialized. Plain HTTP is accepted only for localhost.
+- **A choice of HTTP client**: curl by default, any PSR-18 client through `Psr18Transport`, or
+  your own transport. A PSR-3 logger receives one record per attempt.
+- **Testing without the network**: `Esimba::fake()` with a `FakeTransport` of queued responses.
+- Examples that run as they are from the command line, in the `examples` folder. `first-line.php`
+  is the complete first flow, from the catalogue to a line with data on it.

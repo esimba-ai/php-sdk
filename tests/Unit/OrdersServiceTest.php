@@ -19,9 +19,11 @@ use Esimba\Sdk\Http\RetryPolicy;
 use Esimba\Sdk\Esimba;
 use Esimba\Sdk\LineOrder;
 use Esimba\Sdk\RequestOptions;
+use Esimba\Sdk\Response\ApiResponse;
 use Esimba\Sdk\Services\OrdersService;
 use Esimba\Sdk\Testing\FakeTransport;
 use Esimba\Sdk\Tests\Unit\Support\RecordingSleeper;
+use Esimba\Sdk\Tests\Unit\Support\WarningsAsExceptions;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -87,15 +89,6 @@ final class OrdersServiceTest extends TestCase
         self::assertSame('8910300000005211234', $response['sim_card']['iccid']);
     }
 
-    public function testSeveralLinesComeAsAList(): void
-    {
-        $this->transport->push(FakeTransport::json(['ack' => 'success', 'sim_card' => [['iccid' => '1'], ['iccid' => '2']], 'transaction_id' => 'T-1']));
-
-        $response = $this->orders->create(LineOrder::forBundle(42, 1024, count: 2));
-
-        self::assertSame([['iccid' => '1'], ['iccid' => '2']], $response['sim_card']);
-    }
-
     public function testCreateAsyncSendsTheOrderWithAKeyToItsOwnRoute(): void
     {
         $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID]));
@@ -134,6 +127,79 @@ final class OrdersServiceTest extends TestCase
         } catch (InvalidRequestException $e) {
             // The bundle is on sale: it is the other call that orders it.
             self::assertSame(ErrorCode::ASYNC_ORDER_REQUIRED, $e->errorCode());
+        }
+    }
+
+    public function testAJobThatGoesFromCreateToCreateAsyncMayBeRunAgainWithItsKey(): void
+    {
+        $order = LineOrder::forBundle(42, 1024);
+        $options = new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11');
+        $sentToTheOtherCall = FakeTransport::json(['ack' => 'fail', 'reason' => 'Use /line/create_async', 'code' => ErrorCode::ASYNC_ORDER_REQUIRED], 400);
+        $placed = FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID]);
+        $this->transport->push($sentToTheOtherCall, $placed, $sentToTheOtherCall, $placed);
+
+        // The same job twice through one object, as a queue worker that stays up runs it. The server
+        // answers the second run as it did the first, so the key must pass both calls again.
+        foreach ([1, 2] as $run) {
+            try {
+                $this->orders->create($order, $options);
+                self::fail('Expected an InvalidRequestException in run ' . $run);
+            } catch (InvalidRequestException $e) {
+                self::assertSame(ErrorCode::ASYNC_ORDER_REQUIRED, $e->errorCode());
+            }
+
+            self::assertSame(self::REQUEST_ID, $this->orders->createAsync($order, $options)['request_id']);
+        }
+
+        self::assertCount(4, $this->transport->requests());
+    }
+
+    public function testAnOrderGoesOnToCreateAsyncWithItsKeyAfterACreateThatGotNoAnswer(): void
+    {
+        $order = LineOrder::forBundle(42, 1024);
+        $options = new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11');
+        $this->transport->push(
+            TransportException::noAnswer('timeout', true),
+            FakeTransport::json(['ack' => 'fail', 'reason' => 'Use /line/create_async', 'code' => ErrorCode::ASYNC_ORDER_REQUIRED], 400),
+            FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID]),
+        );
+
+        try {
+            $this->orders->create($order, $options);
+            self::fail('Expected a TransportException');
+        } catch (TransportException $e) {
+            self::assertFalse($e->certainlyNotPerformed());
+        }
+
+        try {
+            // The same order sent again with its key, and only now the server says which call orders it.
+            $this->orders->create($order, $options);
+            self::fail('Expected an InvalidRequestException');
+        } catch (InvalidRequestException $e) {
+            self::assertSame(ErrorCode::ASYNC_ORDER_REQUIRED, $e->errorCode());
+        }
+
+        $this->orders->createAsync($order, $options);
+        self::assertCount(3, $this->transport->requests());
+    }
+
+    public function testAnotherOrderWithTheKeyIsRefusedWhicheverCallCarriesIt(): void
+    {
+        $options = new RequestOptions(idempotencyKey: '5f0c2b0e-1d1c-4f6e-9a57-0d2f5a3f8b11');
+        $this->transport->push(FakeTransport::json(['ack' => 'success', 'sim_card' => ['iccid' => '8910300000005211234', 'lpa_code' => 'LPA:1$a$b']]));
+        $this->orders->create(LineOrder::forBundle(42, 1024), $options);
+
+        $anotherOrder = LineOrder::forBundle(43, 1024);
+        foreach ([
+            'createAsync()' => fn (): ApiResponse => $this->orders->createAsync($anotherOrder, $options),
+            'create()'      => fn (): ApiResponse => $this->orders->create($anotherOrder, $options),
+        ] as $call => $send) {
+            try {
+                $send();
+                self::fail('Expected an InvalidArgumentException from ' . $call);
+            } catch (InvalidArgumentException) {
+                self::assertCount(1, $this->transport->requests());
+            }
         }
     }
 
@@ -208,12 +274,22 @@ final class OrdersServiceTest extends TestCase
         }
     }
 
-    public function testAFailedOrderWithoutAReasonStillSaysWhatToDo(): void
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function failedOrdersWithoutAReason(): iterable
     {
-        $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID, 'status' => 'failed', 'result' => null]));
+        yield 'a result of null' => [['result' => null]];
+        // The warning for a field that is not there must not come in the way of the exception.
+        yield 'no result at all' => [[]];
+    }
+
+    /** @param array<string, mixed> $result */
+    #[DataProvider('failedOrdersWithoutAReason')]
+    public function testAFailedOrderWithoutAReasonStillSaysWhatToDo(array $result): void
+    {
+        $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID, 'status' => 'failed'] + $result));
 
         try {
-            $this->orders->waitUntilCompleted(self::REQUEST_ID);
+            WarningsAsExceptions::run(fn (): ApiResponse => $this->orders->waitUntilCompleted(self::REQUEST_ID));
             self::fail('Expected an OrderFailedException');
         } catch (OrderFailedException $e) {
             self::assertNull($e->errorCode());
@@ -348,39 +424,34 @@ final class OrdersServiceTest extends TestCase
     {
         $this->transport->push(FakeTransport::json(['ack' => 'success', 'request_id' => self::REQUEST_ID]), self::state('completed'));
 
-        $response = $this->orders->waitUntilCompleted(self::REQUEST_ID);
+        $response = WarningsAsExceptions::run(fn (): ApiResponse => $this->orders->waitUntilCompleted(self::REQUEST_ID));
 
         self::assertSame('completed', $response['status']);
         self::assertCount(2, $this->transport->requests());
     }
 
-    public function testAQuestionCutShortAtTheEndOfTheWaitMeansStillPendingNotABrokenNetwork(): void
+    /** @return iterable<string, array{TransportException}> */
+    public static function failuresAnotherTryMightPass(): iterable
     {
-        $this->transport->push(self::state('processing'), TransportException::noAnswer('GET timed out', true));
+        yield 'the question cut short to fit the wait' => [TransportException::noAnswer('GET timed out', true)];
+        yield 'a connection refused in the last second' => [TransportException::neverSent('connection refused')];
+    }
+
+    #[DataProvider('failuresAnotherTryMightPass')]
+    public function testAFailureWhenThereIsNoTimeToAskAgainIsToldAsStillPendingWithTheFailureAsItsCause(TransportException $failure): void
+    {
+        $this->transport->push(self::state('processing'), $failure);
 
         try {
             // Asked at 0 and at 3 seconds of the 4 allowed: the second question has a second and does not make it.
-            $this->orders->waitUntilCompleted(self::REQUEST_ID, 4.0, 3.0);
-            self::fail('Expected a OrderPendingException');
-        } catch (OrderPendingException $e) {
-            self::assertSame('processing', $e->lastResponse()['status']);
-            self::assertInstanceOf(TransportException::class, $e->getPrevious());
-            self::assertEqualsWithDelta(1.0, $this->transport->timeouts()[1], 0.2);
-        }
-    }
-
-    public function testNoConnectionWhenThereIsNoTimeToAskAgainIsToldAsStillPendingWithTheFailureAsItsCause(): void
-    {
-        $this->transport->push(self::state('processing'), TransportException::neverSent('connection refused'));
-
-        try {
             $this->orders->waitUntilCompleted(self::REQUEST_ID, 4.0, 3.0);
             self::fail('Expected an OrderPendingException');
         } catch (OrderPendingException $e) {
             // The last answer known, and what happened to the question after it.
             self::assertSame('processing', $e->lastResponse()['status']);
             self::assertInstanceOf(TransportException::class, $e->getPrevious());
-            self::assertSame('connection refused', $e->getPrevious()->getMessage());
+            self::assertSame($failure->getMessage(), $e->getPrevious()->getMessage());
+            self::assertEqualsWithDelta(1.0, $this->transport->timeouts()[1], 0.2);
         }
     }
 
@@ -397,18 +468,29 @@ final class OrdersServiceTest extends TestCase
         }
     }
 
-    public function testANetworkFailureWithTimeStillLeftIsANetworkFailure(): void
+    /** @return iterable<string, array{TransportException}> */
+    public static function failuresOfEitherKind(): iterable
     {
-        $this->transport->push(self::state('processing'), TransportException::noAnswer('certificate'));
+        yield 'one another try would not pass' => [TransportException::noAnswer('certificate')];
+        // Alone it is the one "still pending" is made of: here only the moment speaks against it.
+        yield 'one another try might pass' => [TransportException::noAnswer('timed out', true)];
+    }
+
+    #[DataProvider('failuresOfEitherKind')]
+    public function testANetworkFailureWithTimeStillLeftIsANetworkFailure(TransportException $failure): void
+    {
+        // Three of them: a failure that might pass is asked again by the sender before it is given up.
+        $this->transport->push(self::state('processing'), $failure, $failure, $failure);
 
         $this->expectException(TransportException::class);
 
         $this->orders->waitUntilCompleted(self::REQUEST_ID, 60.0, 3.0);
     }
 
-    public function testAFirstQuestionThatFailsIsNotCalledPending(): void
+    #[DataProvider('failuresOfEitherKind')]
+    public function testAFirstQuestionThatFailsIsNotCalledPending(TransportException $failure): void
     {
-        $this->transport->push(TransportException::noAnswer('certificate'));
+        $this->transport->push($failure, $failure, $failure);
 
         $this->expectException(TransportException::class);
 

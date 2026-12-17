@@ -6,8 +6,9 @@ namespace Esimba\Sdk\Response;
 
 /**
  * A successful answer: the server's JSON exactly as sent, no field renamed or dropped.
- * Read it as an array (`$response['account_balance']`) or take toArray(). As with an array and
- * isset(), a field that is absent or null reads as null.
+ * Read it as an array (`$response['account_balance']`) or take toArray(). It behaves as an array
+ * does: a field that is not in the answer reads as null with a warning, since it is most often a
+ * misspelt name, and isset() and `??` ask about a field without one.
  *
  * @implements \ArrayAccess<array-key, mixed>
  */
@@ -67,7 +68,20 @@ final class ApiResponse implements \ArrayAccess, \JsonSerializable
 
     public function offsetGet(mixed $offset): mixed
     {
-        return $this->data[$offset] ?? null;
+        if (array_key_exists($offset, $this->data)) {
+            return $this->data[$offset];
+        }
+
+        // What PHP does for an array. Silence here would turn a misspelt field into a null that
+        // looks like data: an empty install code, a balance of nothing. PHP names this file as the
+        // place of the warning, so the message says where the field was read.
+        $reader = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)[0];
+        trigger_error(
+            sprintf('Undefined field "%s" in the API response, read in %s on line %d', $offset, $reader['file'] ?? 'unknown', $reader['line'] ?? 0),
+            E_USER_WARNING,
+        );
+
+        return null;
     }
 
     public function offsetSet(mixed $offset, mixed $value): never

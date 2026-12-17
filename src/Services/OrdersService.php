@@ -20,7 +20,9 @@ use Esimba\Sdk\Response\ApiResponse;
  *
  * Some bundles are ordered with create() and answered at once, others only with createAsync(),
  * which answers with a request id to ask about later; the server refuses the wrong one with the
- * codes async_order_required and sync_order_required.
+ * codes async_order_required and sync_order_required. An order refused with async_order_required
+ * was certainly not placed and goes to createAsync() with the same key. To a key of your own both
+ * calls are one: a job that tries create() and then createAsync() may be run again with its key.
  *
  * Both calls charge the account and carry an Idempotency-Key (unless idempotency is off in the
  * config and no key is given). The SDK waits at least 90 seconds for them (the server may be
@@ -46,6 +48,9 @@ final class OrdersService
     private const string STATUS_COMPLETED = 'completed';
 
     private const string STATUS_FAILED = 'failed';
+
+    /** What a key of the caller's own names here: the order, whichever of the two calls carries it. */
+    private const string NAMED_BY_KEY = 'order';
 
     /**
      * @internal use Esimba::orders()
@@ -74,7 +79,7 @@ final class OrdersService
             throw new InvalidArgumentException('refillMb is required for create(); only createAsync() takes an order without it');
         }
 
-        return $this->sender->post('line/create', $order->toArray(), $options, acceptsIdempotencyKey: true);
+        return $this->sender->post('line/create', $order->toArray(), $options, acceptsIdempotencyKey: true, namedByKey: self::NAMED_BY_KEY);
     }
 
     /**
@@ -88,7 +93,7 @@ final class OrdersService
      */
     public function createAsync(LineOrder $order, ?RequestOptions $options = null): ApiResponse
     {
-        return $this->sender->post('line/create_async', $order->toArray(), $options, acceptsIdempotencyKey: true);
+        return $this->sender->post('line/create_async', $order->toArray(), $options, acceptsIdempotencyKey: true, namedByKey: self::NAMED_BY_KEY);
     }
 
     /**
@@ -161,10 +166,12 @@ final class OrdersService
 
                 throw $e;
             }
-            if ($response['status'] === self::STATUS_COMPLETED) {
+            // An answer without a status is one the order is still waited for with.
+            $status = $response['status'] ?? null;
+            if ($status === self::STATUS_COMPLETED) {
                 return $response;
             }
-            if ($response['status'] === self::STATUS_FAILED) {
+            if ($status === self::STATUS_FAILED) {
                 // The server has given the order up and says to stop asking: more questions would
                 // only end as "still pending", which is not what happened.
                 throw new OrderFailedException($orderRequestId, $response);

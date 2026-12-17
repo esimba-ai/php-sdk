@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Http;
 
+use Esimba\Sdk\Exception\ApiException;
+use Esimba\Sdk\Exception\ResponseException;
 use Esimba\Sdk\Exception\TransportException;
 
 /**
  * Decides whether a failed request is sent again and how long to wait first.
  *
  * How far a request may be repeated is told by Repeat: a read after any failure that may pass, a
- * write only when the first try is known not to have started.
+ * write only when the first try is known not to have started, which is what the failure itself
+ * answers with certainlyNotPerformed().
  *
  * @internal
  */
@@ -50,10 +53,12 @@ final class RetryPolicy
     }
 
     /**
-     * @param int         $attempt      number of the attempt that has just failed, starting at 1
-     * @param Repeat      $repeat       how far this request may be repeated
+     * @param int                    $attempt number of the attempt that has just failed, starting at 1
+     * @param Repeat                 $repeat  how far this request may be repeated
+     * @param ResponseException|null $refusal what the answer was read as; a write is sent again only when it says
+     *                                        that nothing was done
      */
-    public function shouldRetry(int $attempt, Repeat $repeat, ?Response $response, ?TransportException $exception): bool
+    public function shouldRetry(int $attempt, Repeat $repeat, ?Response $response, ?TransportException $exception, ?ResponseException $refusal = null): bool
     {
         if ($attempt > $this->maxRetries) {
             return false;
@@ -71,7 +76,13 @@ final class RetryPolicy
             return false;
         }
 
-        return in_array($response->status, $repeat === Repeat::Always ? self::RETRYABLE_STATUSES : self::NOT_STARTED_STATUSES, true);
+        if (! in_array($response->status, $repeat === Repeat::Always ? self::RETRYABLE_STATUSES : self::NOT_STARTED_STATUSES, true)) {
+            return false;
+        }
+
+        // The request limit turns a request away before the route is reached, and its refusal says so.
+        // A 429 with a code the server can give later on, after the account was charged, does not.
+        return $repeat === Repeat::Always || ($refusal instanceof ApiException && $refusal->certainlyNotPerformed());
     }
 
     /**

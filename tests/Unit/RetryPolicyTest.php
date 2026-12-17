@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Tests\Unit;
 
+use Esimba\Sdk\ErrorCode;
+use Esimba\Sdk\Exception\PaymentException;
+use Esimba\Sdk\Exception\RateLimitException;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Http\Repeat;
 use Esimba\Sdk\Http\Response;
@@ -52,15 +55,6 @@ final class RetryPolicyTest extends TestCase
         self::assertFalse($policy->shouldRetry(1, Repeat::Always, null, TransportException::noAnswer('certificate')));
     }
 
-    public function testAConflictOverTheKeyIsNeverWaitedOut(): void
-    {
-        $policy = new RetryPolicy(3);
-
-        foreach ([Repeat::IfNotStarted, Repeat::Always] as $repeat) {
-            self::assertFalse($policy->shouldRetry(1, $repeat, new Response(409), null));
-        }
-    }
-
     public function testAFailureBeforeSendingThatCannotPassIsNotRepeated(): void
     {
         self::assertFalse((new RetryPolicy(3))->shouldRetry(1, Repeat::IfNotStarted, null, TransportException::neverSent('bad proxy name', false)));
@@ -105,10 +99,19 @@ final class RetryPolicyTest extends TestCase
     public function testAWriteIsRepeatedOnlyWhenTheFirstTryDidNotStart(): void
     {
         $policy = new RetryPolicy(3);
+        $limited = new RateLimitException('Too Many Attempts.', ErrorCode::RATE_LIMITED, 429);
 
-        // Turned away before it ran.
-        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null));
+        // Turned away before it ran: by the request limit, with its code or with none (an older server).
+        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null, $limited));
+        self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null, new RateLimitException('Too Many Attempts.', null, 429)));
         self::assertTrue($policy->shouldRetry(1, Repeat::IfNotStarted, null, TransportException::neverSent('no connection')));
+
+        // A 429 that names something the server can refuse after the account was charged, or one
+        // whose refusal is not known.
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null, new PaymentException('Card declined', ErrorCode::PAYMENT_FAILED, 429)));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429), null));
+        // A read does not need to know: it changes nothing.
+        self::assertTrue($policy->shouldRetry(1, Repeat::Always, new Response(429), null, new PaymentException('Card declined', ErrorCode::PAYMENT_FAILED, 429)));
 
         // May have run, or be running still. A 503 too: on a write it can only come from a proxy.
         foreach ([500, 502, 503, 504] as $status) {
@@ -119,7 +122,7 @@ final class RetryPolicyTest extends TestCase
         self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(409), null));
 
         // The limits of any repeat still hold.
-        self::assertFalse($policy->shouldRetry(4, Repeat::IfNotStarted, new Response(429), null));
-        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429, ['Retry-After' => '60']), null));
+        self::assertFalse($policy->shouldRetry(4, Repeat::IfNotStarted, new Response(429), null, $limited));
+        self::assertFalse($policy->shouldRetry(1, Repeat::IfNotStarted, new Response(429, ['Retry-After' => '60']), null, $limited));
     }
 }

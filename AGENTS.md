@@ -40,15 +40,28 @@ Both `composer test` and `composer stan` must pass before a commit. CI runs them
    start.** Orders, refills and `addPlan()` charge. They go through `RequestSender::post()` with
    `acceptsIdempotencyKey: true`, wait at least 90 seconds, and are repeated only after the request
    limit turned them away or the request was never sent. Do not add a retry after a timeout, a 5xx
-   or an answer that could not be read.
+   or an answer that could not be read. Their answer is a success only with `"ack": "success"`;
+   anything else that is not a refusal is an `UnexpectedResponseException` (outcome unknown).
+   A key of the caller's own that already went out with another call is refused before sending
+   (`RequestSender::keepKeyWithItsCall()`). The server refuses such a key too
+   (`idempotency_key_mismatch`), but only within one kind of call and once the first call went
+   through. The key is free again only when its first call certainly did nothing
+   (`RequestSender::failed()`).
+   To the key, `create()` and `createAsync()` with the same order are one call (`namedByKey`).
 2. **`certainlyNotPerformed()` is true only when the server did nothing.** The list of codes is
    `ApiException::REFUSED_BEFORE_ANYTHING_WAS_DONE`. Add a code there only after reading the server
    code and seeing that the refusal comes before any charge and any change of a line. A test pins
    the exact list.
 3. **The API keys appear nowhere**: not in a dump of `Config` or `Esimba`, not in a log record, an
    exception message or a stack trace. Parameters that carry them are marked `#[\SensitiveParameter]`.
-   The query string of a request stays out of messages and logs too (`QueryStrings`).
-4. **Answers are the server's JSON as it came.** No renamed fields and no classes with fields in 1.x.
+   The query string of a request stays out of messages and logs too (`QueryStrings`). An exception
+   that is not the SDK's own (an HTTP client's, a transport's) is never kept as the previous one:
+   it may hold the request with the keys. `TransportException` turns such a cause into text by
+   itself (`TransportCause`); any other exception that chains a foreign one does the same.
+4. **Answers are the server's JSON as it came.** No renamed fields, and in 1.x no method stops
+   returning `ApiResponse`. A class with fields may be added beside it, as long as it still reads
+   as `$line['status']`. A field that is not in the answer reads as null with a warning, as in a
+   PHP array: inside the SDK read a field the server may leave out with `??`.
 5. **Nothing breaks inside 1.x**: no method removed or renamed, no argument reordered. A new
    argument goes last, before `$options`, with a default.
 6. **A refusal code the SDK does not know stays a plain `ApiException`**, so a later version that
