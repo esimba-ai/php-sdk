@@ -13,7 +13,7 @@ namespace Esimba\Sdk\Exception;
  * others come after the signature was found right: the event is the server's own but too old, or
  * shaped in a way this SDK cannot read.
  */
-final class WebhookVerificationException extends EsimbaException
+final class WebhookVerificationException extends \RuntimeException implements EsimbaThrowable
 {
     public const string NO_SIGNATURE = 'no_signature';
     public const string SIGNATURE_MISMATCH = 'signature_mismatch';

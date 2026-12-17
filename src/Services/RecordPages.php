@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Esimba\Sdk\Services;
 
-use Esimba\Sdk\Exception\ApiException;
+use Esimba\Sdk\Exception\UnexpectedResponseException;
 use Esimba\Sdk\Response\ApiResponse;
 
 /**
  * Walks a paged list one record at a time, asking for the next page only when the loop gets to
  * it. The lists differ in where they keep the records (`transactions.data`, `sim_cards.items`);
  * the page numbers are named the same.
+ *
+ * A page that does not say which page is the last is an error, not the end of the list: a loop
+ * that stopped there would hand over a part of the records as all of them.
  *
  * @internal
  */
@@ -32,31 +35,32 @@ final class RecordPages
             $list = $response[$listKey];
             $records = is_array($list) ? ($list[$recordsKey] ?? null) : null;
             if (! is_array($list) || ! is_array($records)) {
-                throw self::unexpected($response, $listKey);
+                throw self::unexpected($response, 'without a page of records in "' . $listKey . '"');
+            }
+            $lastPage = $list['last_page'] ?? null;
+            if (! is_int($lastPage)) {
+                throw self::unexpected($response, 'without the number of the last page in "' . $listKey . '"');
             }
 
             foreach ($records as $record) {
                 if (! is_array($record)) {
-                    throw self::unexpected($response, $listKey);
+                    throw self::unexpected($response, 'with a record that is not an object in "' . $listKey . '"');
                 }
                 yield $number++ => $record;
             }
 
-            $lastPage = $list['last_page'] ?? null;
-            if ($records === [] || ! is_int($lastPage) || $page >= $lastPage) {
+            if ($records === [] || $page >= $lastPage) {
                 return;
             }
         }
     }
 
-    private static function unexpected(ApiResponse $response, string $listKey): ApiException
+    private static function unexpected(ApiResponse $response, string $how): UnexpectedResponseException
     {
-        return new ApiException(
-            'The API answered without a page of records in "' . $listKey . '"',
-            null,
+        return new UnexpectedResponseException(
+            'The API answered ' . $how,
             $response->httpStatus(),
             $response->requestId(),
-            [],
             (string) json_encode($response->toArray()),
         );
     }

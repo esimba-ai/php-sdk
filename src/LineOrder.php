@@ -57,7 +57,7 @@ final readonly class LineOrder
      */
     public static function byCountry(
         string $countryCode,
-        BundleKind $type,
+        BundleKind $kind,
         int $refillMb,
         ?int $refillDays = null,
         BundlePreference $preference = BundlePreference::Default,
@@ -69,11 +69,11 @@ final readonly class LineOrder
         if (preg_match('/\A[A-Za-z]{2}\z/', $countryCode) !== 1) {
             throw new InvalidArgumentException('countryCode must be two letters, e.g. FR');
         }
-        if ($type === BundleKind::Travel && $refillDays === null) {
+        if ($kind === BundleKind::Travel && $refillDays === null) {
             throw new InvalidArgumentException('refillDays is required for a travel bundle');
         }
 
-        $filters = ['country_code' => strtoupper($countryCode), 'type' => $type->value, 'preference' => $preference->value];
+        $filters = ['country_code' => strtoupper($countryCode), 'type' => $kind->value, 'preference' => $preference->value];
 
         return new self(['filters' => $filters] + self::common($refillMb, $refillDays, $count, $addInInventory, $voiceMinutes, $smsCount));
     }

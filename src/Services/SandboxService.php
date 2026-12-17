@@ -35,7 +35,8 @@ final class SandboxService
      *
      * @param int $usedMb megabytes to use up, 1 to 1048576
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function simulateUsage(string $iccid, int $usedMb, ?RequestOptions $options = null): ApiResponse
     {

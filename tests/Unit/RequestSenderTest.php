@@ -12,6 +12,7 @@ use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\RateLimitException;
 use Esimba\Sdk\Exception\ServerException;
 use Esimba\Sdk\Exception\TransportException;
+use Esimba\Sdk\Exception\UnexpectedResponseException;
 use Esimba\Sdk\Http\ErrorParser;
 use Esimba\Sdk\RequestOptions;
 use Esimba\Sdk\Http\RequestSender;
@@ -105,7 +106,7 @@ final class RequestSenderTest extends TestCase
     {
         $this->transport->push(new Response(200, [], '"ok"'));
 
-        $this->expectException(ApiException::class);
+        $this->expectException(UnexpectedResponseException::class);
         $this->expectExceptionMessage('not a JSON object or list');
 
         $this->sender()->get('bundles');
@@ -117,9 +118,11 @@ final class RequestSenderTest extends TestCase
 
         try {
             $this->sender()->get('bundles');
-            self::fail('Expected an ApiException');
-        } catch (ApiException $e) {
-            self::assertNull($e->errorCode());
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
+            // Not a refusal: a catch written for an ApiException must not take it for one.
+            self::assertNotContains(ApiException::class, class_parents($e));
+            self::assertSame(200, $e->httpStatus());
             self::assertSame('req-9', $e->requestId());
             self::assertSame('<html>ok</html>', $e->rawBody());
         }
@@ -197,14 +200,14 @@ final class RequestSenderTest extends TestCase
 
     public function testNetworkFailureOfAReadIsRepeated(): void
     {
-        $this->transport->push(new TransportException('timeout', true), FakeTransport::json(['ok' => true]));
+        $this->transport->push(TransportException::noAnswer('timeout', true), FakeTransport::json(['ok' => true]));
 
         self::assertSame(['ok' => true], $this->sender()->get('lines')->toArray());
     }
 
     public function testNetworkFailureThatCannotPassIsNotRepeated(): void
     {
-        $this->transport->push(new TransportException('bad certificate', false));
+        $this->transport->push(TransportException::noAnswer('bad certificate'));
 
         $this->expectException(TransportException::class);
         try {
@@ -216,7 +219,7 @@ final class RequestSenderTest extends TestCase
 
     public function testAWriteWithoutAKeyThatMayHaveRunIsNotSentAgain(): void
     {
-        $this->transport->push(new TransportException('timeout', true));
+        $this->transport->push(TransportException::noAnswer('timeout', true));
         try {
             $this->sender()->post('line/1/block', ['reason' => 'lost']);
             self::fail('Expected a TransportException');
@@ -236,7 +239,7 @@ final class RequestSenderTest extends TestCase
     public function testAWriteWithoutAKeyThatDidNotStartIsSentAgain(): void
     {
         $this->transport->push(
-            new TransportException('no connection', true, null, true),
+            TransportException::neverSent('no connection'),
             new Response(429, ['Retry-After' => '2']),
             FakeTransport::json(['ack' => 'success']),
         );
@@ -255,7 +258,7 @@ final class RequestSenderTest extends TestCase
     public function testOrderGetsAnIdempotencyKeyAndRepeatsWithTheSameKeyAndBody(): void
     {
         $this->transport->push(
-            new TransportException('no connection', true, null, true),
+            TransportException::neverSent('no connection'),
             new Response(429, ['Retry-After' => '2']),
             FakeTransport::json(['ack' => 'success']),
         );
@@ -278,8 +281,8 @@ final class RequestSenderTest extends TestCase
      */
     public static function failuresAfterWhichAnOrderMayHaveRun(): iterable
     {
-        yield 'timeout' => [new TransportException('timeout', true)];
-        yield 'broken transfer' => [new TransportException('recv failure', true)];
+        yield 'timeout' => [TransportException::noAnswer('timeout', true)];
+        yield 'broken transfer' => [TransportException::noAnswer('recv failure', true)];
         yield '500' => [new Response(500)];
         yield '502' => [new Response(502)];
         yield '503' => [new Response(503)];
@@ -302,24 +305,37 @@ final class RequestSenderTest extends TestCase
 
     public function testTheSameFailuresOfAReadAreRepeated(): void
     {
-        $this->transport->push(new TransportException('timeout', true), new Response(500), new Response(502), FakeTransport::json(['ack' => 'success']));
+        $this->transport->push(TransportException::noAnswer('timeout', true), new Response(500), new Response(502), FakeTransport::json(['ack' => 'success']));
 
         $this->sender()->get('lines');
 
         self::assertCount(4, $this->transport->requests());
     }
 
-    public function testCallsThatChargeGetALongerTimeoutUnlessTheCallerSetsOne(): void
+    public function testCallsThatChargeGetALongerTimeout(): void
     {
-        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]));
+        $this->transport->push(FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]), FakeTransport::json([]));
         $sender = $this->sender();
 
         $sender->post('line/create', ['bundle_id' => 5], null, true);
-        $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(timeout: 20.0), true);
-        $sender->post('line/1/block', ['reason' => 'lost']);
+        $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(timeout: 300.0), true);
+        $sender->post('line/create', ['bundle_id' => 5], new RequestOptions(timeout: 90.0), true);
+        $sender->post('line/1/block', ['reason' => 'lost'], new RequestOptions(timeout: 20.0));
         $sender->get('lines');
 
-        self::assertSame([90.0, 20.0, 30.0, 30.0], $this->transport->timeouts());
+        self::assertSame([90.0, 300.0, 90.0, 20.0, 30.0], $this->transport->timeouts());
+    }
+
+    public function testACallThatChargesCannotBeGivenUpEarly(): void
+    {
+        try {
+            $this->sender()->post('line/create', ['bundle_id' => 5], new RequestOptions(timeout: 89.9), true);
+            self::fail('Expected an InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('90 seconds or more', $e->getMessage());
+            // Refused before anything was sent, not quietly raised.
+            self::assertSame([], $this->transport->requests());
+        }
     }
 
     public function testAConfiguredTimeoutLongerThanTheChargingOneIsKept(): void
@@ -442,7 +458,7 @@ final class RequestSenderTest extends TestCase
 
     public function testRedirectIsAnErrorAndIsNotRepeated(): void
     {
-        $this->transport->push(new Response(302, ['Location' => 'https://www.api.test/api/v2/lines']));
+        $this->transport->push(new Response(302, ['Location' => 'https://www.api.test/api/v2/lines?common_filter=8910300000005211234']));
 
         try {
             $this->sender()->get('lines');
@@ -450,6 +466,7 @@ final class RequestSenderTest extends TestCase
         } catch (ApiException $e) {
             self::assertSame(302, $e->httpStatus());
             self::assertCount(1, $this->transport->requests());
+            self::assertStringContainsString('to "https://www.api.test/api/v2/lines"', $e->getMessage());
         }
     }
 
@@ -504,7 +521,7 @@ final class RequestSenderTest extends TestCase
 
     public function testWithoutAKeyAnOrderStillGetsTheLongerTimeoutAndTheSameCarefulRepeat(): void
     {
-        $this->transport->push(new TransportException('no connection', true, null, true), FakeTransport::json(['ack' => 'success']));
+        $this->transport->push(TransportException::neverSent('no connection'), FakeTransport::json(['ack' => 'success']));
 
         $this->sender(autoIdempotency: false)->post('line/create', ['bundle_id' => 5], null, true);
 
@@ -515,7 +532,7 @@ final class RequestSenderTest extends TestCase
 
     public function testAFailedCallSaysWhichKeyItWentWith(): void
     {
-        $this->transport->push(new TransportException('timeout', true), new Response(500), FakeTransport::json(['ack' => 'fail', 'code' => 'payment_failed'], 400), new Response(500));
+        $this->transport->push(TransportException::noAnswer('timeout', true), new Response(500), FakeTransport::json(['ack' => 'fail', 'code' => 'payment_failed'], 400), new Response(500));
         $sender = $this->sender();
 
         // The key the SDK made itself: the only way for the caller to learn it.
@@ -654,7 +671,7 @@ final class RequestSenderTest extends TestCase
             try {
                 $this->sender(retries: 0)->get('lines');
                 self::fail('Expected an ApiException');
-            } catch (ApiException $e) {
+            } catch (ApiException|UnexpectedResponseException $e) {
                 self::assertStringNotContainsStringIgnoringCase('esimba', $e->getMessage());
             }
         }
@@ -703,14 +720,16 @@ final class RequestSenderTest extends TestCase
         self::assertStringNotContainsString('token-1', $all);
 
         $logger->lines = [];
-        $this->transport->push(new TransportException('timeout', true), new Response(200, [], '<html>ok</html>'));
+        $this->transport->push(TransportException::noAnswer('timeout', true), new Response(200, [], '<html>ok</html>'));
         try {
             $this->sender(logger: $logger)->get('lines', ['secret' => 'q-1']);
             self::fail('Expected an ApiException');
-        } catch (ApiException) {
+        } catch (ApiException|UnexpectedResponseException) {
             $logged = implode("\n", $logger->lines);
             self::assertSame(1, substr_count($logged, '"warning","API request got no answer: timeout"'));
-            self::assertSame(1, substr_count($logged, '"warning","API request refused'));
+            // A success that cannot be read is not logged as a refusal: the order most likely went through.
+            self::assertSame(1, substr_count($logged, '"warning","API answer could not be read'));
+            self::assertSame(0, substr_count($logged, 'API request refused'));
             self::assertStringNotContainsString('"debug"', $logged);
             self::assertStringNotContainsString('q-1', $logged);
         }
@@ -722,11 +741,11 @@ final class RequestSenderTest extends TestCase
 
         try {
             $this->sender(retries: 0)->get('account_balance');
-            self::fail('Expected an ApiException');
-        } catch (ApiException $e) {
+            self::fail('Expected an UnexpectedResponseException');
+        } catch (UnexpectedResponseException $e) {
             self::assertSame(200, $e->httpStatus());
             self::assertSame('req-9', $e->requestId());
-            self::assertNull($e->errorCode());
+            self::assertFalse($e->certainlyNotPerformed());
         }
     }
 

@@ -44,13 +44,13 @@ final class CurlTransport implements Transport
     public function send(#[\SensitiveParameter] Request $request, float $timeout): Response
     {
         if ($request->url === '' || $request->method === '') {
-            throw new TransportException('A request needs a method and a URL');
+            throw TransportException::neverSent('A request needs a method and a URL', false);
         }
 
         if ($this->handle === null) {
             $created = curl_init();
             if ($created === false) {
-                throw new TransportException('Could not initialise curl');
+                throw TransportException::neverSent('Could not initialise curl', false);
             }
             $this->handle = $created;
         }
@@ -108,21 +108,14 @@ final class CurlTransport implements Transport
         $status = curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 
         if (! is_string($body) || $errno !== 0) {
-            throw new TransportException(
-                sprintf('%s %s failed: %s', $request->method, self::withoutQuery($request->url), $error !== '' ? $error : 'curl error ' . $errno),
-                in_array($errno, self::RETRYABLE_ERRORS, true),
-                null,
-                in_array($errno, self::ERRORS_BEFORE_SENDING, true),
-            );
+            $message = sprintf('%s %s failed: %s', $request->method, QueryStrings::cutFromUrl($request->url), $error !== '' ? $error : 'curl error ' . $errno);
+            $retryable = in_array($errno, self::RETRYABLE_ERRORS, true);
+
+            throw in_array($errno, self::ERRORS_BEFORE_SENDING, true)
+                ? TransportException::neverSent($message, $retryable)
+                : TransportException::noAnswer($message, $retryable);
         }
 
         return new Response($status, $responseHeaders, $body);
-    }
-
-    private static function withoutQuery(string $url): string
-    {
-        $mark = strpos($url, '?');
-
-        return $mark === false ? $url : substr($url, 0, $mark);
     }
 }

@@ -42,7 +42,8 @@ final class LinesService
      * @param bool|null $autoRefill only lines with automatic refill on (true) or off (false)
      * @param bool      $esimOnly   leave physical SIM cards out
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function list(
         int $page = 1,
@@ -92,7 +93,8 @@ final class LinesService
     /**
      * The values the list of lines can be narrowed by, with their names. `GET /lines/filter_data`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function filterData(?RequestOptions $options = null): ApiResponse
     {
@@ -105,7 +107,8 @@ final class LinesService
      * To install an eSIM, take `['sim_card']['lpa_code']`: the server gives no QR image, draw one
      * from that string.
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function get(string $iccid, ?RequestOptions $options = null): ApiResponse
     {
@@ -115,7 +118,8 @@ final class LinesService
     /**
      * Refills the line can buy now. `GET /line/{iccid}/available_refills`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function availableRefills(string $iccid, ?RequestOptions $options = null): ApiResponse
     {
@@ -130,7 +134,8 @@ final class LinesService
      * also brings transactions of the account's other lines. An unknown ICCID gives an empty
      * page, not an error.
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function transactions(
         string $iccid,
@@ -147,7 +152,8 @@ final class LinesService
      * One page of what was changed on the line and by whom; the records are in
      * `['audit_logs']['data']`. `GET /line/{iccid}/audit_logs`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function auditLogs(
         string $iccid,
@@ -165,18 +171,24 @@ final class LinesService
      * the account. `POST /line/{iccid}/refill`
      *
      * The call carries an Idempotency-Key, and the SDK waits at least 90 seconds for it. It is sent again by itself
-     * only when the first try certainly did not start; after a timeout or a server failure the
-     * error comes to you, since the refill may have gone through. Look at the line and its
-     * transactions first: repeating the call with the same `idempotencyKey` in RequestOptions is
-     * safe only when the first try ended well (the server then answers with its result); a first
-     * try that failed half-way, or is still running, is carried out again. The key the failed call
-     * went with is in the exception: `$e->idempotencyKey()`.
+     * only when the first try certainly did not start. Give it a key of your own, made with
+     * Esimba::newIdempotencyKey() and saved before the call, one key for one refill of one line:
+     * without it a job that is run again refills twice.
+     *
+     * When the call fails, `$e->certainlyNotPerformed()` tells whether it may simply be made again.
+     * When it is false the refill may have gone through: look at the line and its transactions
+     * first. Repeating the call with the same key is safe when the first try ended well (the
+     * server answers with its result, for 24 hours) and for about half a minute while it is still
+     * running (the server answers idempotency_conflict). A first try that failed half-way, or one
+     * that runs longer, is carried out again. The key the failed call went with is in the
+     * exception: `$e->idempotencyKey()`.
      *
      * @param int|null $amountMb     megabytes; give this, $amountDays, or both, as the refill is sold
      * @param int|null $voiceMinutes minutes, -1 for unlimited
      * @param int|null $smsCount     messages, -1 for unlimited
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function refill(
         string $iccid,
@@ -206,7 +218,7 @@ final class LinesService
 
     /**
      * Puts a bundle on a physical SIM card that has none yet (a card from the account's inventory);
-     * with $amountMb it is refilled and charged at once. `POST /line/{iccid}/add_plan`
+     * with $amountMb it is refilled and charged at once, without it nothing is charged. `POST /line/{iccid}/add_plan`
      *
      * It is not a way to change the bundle of a line in use. The server refuses an eSIM and a
      * card that already has a bundle with the code invalid_parameter, and a bundle that cannot be
@@ -214,38 +226,34 @@ final class LinesService
      *
      * Carries an Idempotency-Key and is repeated the same careful way as refill().
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
-    public function addPlan(string $iccid, int $bundleId, int $amountMb = 0, ?RequestOptions $options = null): ApiResponse
+    public function addPlan(string $iccid, int $bundleId, ?int $amountMb = null, ?RequestOptions $options = null): ApiResponse
     {
         if ($bundleId < 1) {
             throw new InvalidArgumentException('bundleId must be a positive number');
         }
-        if ($amountMb < 0) {
-            throw new InvalidArgumentException('amountMb must be 0 or more');
-        }
+        self::positive($amountMb, 'amountMb');
 
-        $body = ['bundle_id' => $bundleId];
-        if ($amountMb > 0) {
-            $body['amount_mb'] = $amountMb;
-        }
-
-        return $this->sender->post(self::path($iccid, 'add_plan'), $body, $options, acceptsIdempotencyKey: true);
+        return $this->sender->post(self::path($iccid, 'add_plan'), self::withoutNulls(['bundle_id' => $bundleId, 'amount_mb' => $amountMb]), $options, acceptsIdempotencyKey: true);
     }
 
     /**
      * Makes the line refill itself when its data runs low. `POST /line/{iccid}/turn_on_auto_refill`
      *
-     * @param int   $amountMb          megabytes of each automatic refill, 500 or more
-     * @param float $billProtectAmount the most the automatic refills may cost; 0 for no limit of the line's own
+     * @param int        $amountMb          megabytes of each automatic refill, 500 or more
+     * @param float|null $billProtectAmount the most the automatic refills may cost, more than 0; null for no
+     *                                      limit of the line's own
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function turnOnAutoRefill(
         string $iccid,
         int $amountMb,
         ?int $amountDays = null,
-        float $billProtectAmount = 0.0,
+        ?float $billProtectAmount = null,
         ?int $voiceMinutes = null,
         ?int $smsCount = null,
         ?RequestOptions $options = null,
@@ -254,8 +262,8 @@ final class LinesService
             throw new InvalidArgumentException('amountMb must be ' . self::MIN_AUTO_REFILL_MB . ' or more');
         }
         self::positive($amountDays, 'amountDays');
-        if (! is_finite($billProtectAmount) || $billProtectAmount < 0) {
-            throw new InvalidArgumentException('billProtectAmount must be 0 or more');
+        if ($billProtectAmount !== null && (! is_finite($billProtectAmount) || $billProtectAmount <= 0)) {
+            throw new InvalidArgumentException('billProtectAmount must be more than 0, or null for no limit');
         }
         Arguments::allowance($voiceMinutes, 'voiceMinutes');
         Arguments::allowance($smsCount, 'smsCount');
@@ -263,7 +271,7 @@ final class LinesService
         $body = self::withoutNulls([
             'amount_mb'           => $amountMb,
             'amount_days'         => $amountDays,
-            'bill_protect_amount' => $billProtectAmount > 0 ? $billProtectAmount : null,
+            'bill_protect_amount' => $billProtectAmount,
             'voice_minutes'       => $voiceMinutes,
             'sms_count'           => $smsCount,
         ]);
@@ -274,7 +282,8 @@ final class LinesService
     /**
      * `PUT /line/{iccid}/turn_off_auto_refill`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function turnOffAutoRefill(string $iccid, ?RequestOptions $options = null): ApiResponse
     {
@@ -284,7 +293,8 @@ final class LinesService
     /**
      * Your own note on the line; null clears it. `PUT /line/{iccid}/update_notes`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function updateNotes(string $iccid, ?string $notes, ?RequestOptions $options = null): ApiResponse
     {
@@ -298,7 +308,8 @@ final class LinesService
      * @param \DateTimeInterface|string $date a date, or a string as Y-m-d ("2026-12-31"). Of a date object the
      *                                        calendar day in its own time zone is sent; the server reads the day as UTC
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function setDeactivationDate(string $iccid, \DateTimeInterface|string $date, ?RequestOptions $options = null): ApiResponse
     {
@@ -322,7 +333,8 @@ final class LinesService
      *
      * @param string $reason why, 4 to 191 characters; kept in the line's history
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function block(string $iccid, string $reason, ?RequestOptions $options = null): ApiResponse
     {
@@ -339,7 +351,8 @@ final class LinesService
     /**
      * Takes the block off. `POST /line/{iccid}/restore`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function restore(string $iccid, ?RequestOptions $options = null): ApiResponse
     {

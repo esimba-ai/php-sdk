@@ -35,7 +35,8 @@ final class BundlesService
      *
      * @param bool $withAsync include bundles that can only be ordered with the asynchronous order call
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function list(bool $withAsync = false, ?RequestOptions $options = null): ApiResponse
     {
@@ -45,7 +46,8 @@ final class BundlesService
     /**
      * Bundles of one kind. `GET /bundles/{type}`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function byType(BundleType $type, ?RequestOptions $options = null): ApiResponse
     {
@@ -58,7 +60,8 @@ final class BundlesService
      * For a bundle the server has no details for (the flexible unlimited kind) the answer is
      * HTTP 204 without a body: httpStatus() is 204 and `['bundle']` is null.
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function get(int $id, ?RequestOptions $options = null): ApiResponse
     {
@@ -72,7 +75,8 @@ final class BundlesService
     /**
      * Countries by their id. `GET /countries`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function countries(?RequestOptions $options = null): ApiResponse
     {
@@ -82,7 +86,8 @@ final class BundlesService
     /**
      * Regions by their id. `GET /regions`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function regions(?RequestOptions $options = null): ApiResponse
     {
@@ -92,7 +97,8 @@ final class BundlesService
     /**
      * Mobile networks by their id. `GET /network_providers`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function networkProviders(?RequestOptions $options = null): ApiResponse
     {
@@ -102,7 +108,8 @@ final class BundlesService
     /**
      * Names of the product types. `GET /product_types`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function productTypes(?RequestOptions $options = null): ApiResponse
     {
@@ -112,7 +119,8 @@ final class BundlesService
     /**
      * Phones and other devices that can take an eSIM. `GET /esim_enabled_devices`
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function esimEnabledDevices(?RequestOptions $options = null): ApiResponse
     {

@@ -58,10 +58,10 @@ final class Psr18Transport implements Transport
         } catch (\Throwable $e) {
             // Whatever the client throws, the caller gets an EsimbaException. Only a network failure
             // may pass on another try; anything else would fail the same way again.
-            $mark = strpos($request->url, '?');
-
-            throw new TransportException(
-                sprintf('%s %s failed: %s', $request->method, $mark === false ? $request->url : substr($request->url, 0, $mark), $e->getMessage()),
+            // The client's own words may quote the address in full: the query string is cut from them too.
+            // A client says too little to tell a request never sent from one sent and unanswered.
+            throw TransportException::noAnswer(
+                sprintf('%s %s failed: %s', $request->method, QueryStrings::cutFromUrl($request->url), QueryStrings::cutFromText($e->getMessage())),
                 $e instanceof NetworkExceptionInterface,
                 $e,
             );

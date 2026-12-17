@@ -167,8 +167,10 @@ final class LinesServiceTest extends TestCase
         yield 'refill of 0 days' => [static fn (Esimba $k): mixed => $k->lines()->refill($i, 100, 0)];
         yield 'refill, voice -2' => [static fn (Esimba $k): mixed => $k->lines()->refill($i, 100, voiceMinutes: -2)];
         yield 'add plan, bundle 0' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 0)];
+        yield 'add plan, a refill of 0' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 1, 0)];
         yield 'add plan, negative refill' => [static fn (Esimba $k): mixed => $k->lines()->addPlan($i, 1, -1)];
         yield 'auto refill under the minimum' => [static fn (Esimba $k): mixed => $k->lines()->turnOnAutoRefill($i, 499)];
+        yield 'auto refill, a limit of 0' => [static fn (Esimba $k): mixed => $k->lines()->turnOnAutoRefill($i, 500, billProtectAmount: 0.0)];
         yield 'auto refill, negative limit' => [static fn (Esimba $k): mixed => $k->lines()->turnOnAutoRefill($i, 500, billProtectAmount: -1.0)];
         yield 'auto refill, endless limit' => [static fn (Esimba $k): mixed => $k->lines()->turnOnAutoRefill($i, 500, billProtectAmount: INF)];
         yield 'date in another format' => [static fn (Esimba $k): mixed => $k->lines()->setDeactivationDate($i, '31.12.2026')];

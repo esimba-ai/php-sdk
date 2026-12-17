@@ -66,7 +66,7 @@ final class CatalogueCache
     private function key(string $path, array $query): string
     {
         ksort($query);
-        $source = implode("\n", [$this->config->baseUrl, $this->config->apiKey, ltrim($path, '/'), http_build_query($query)]);
+        $source = implode("\n", [$this->config->baseUrl, $this->config->apiKey(), ltrim($path, '/'), http_build_query($query)]);
 
         return self::KEY_PREFIX . substr(hash('sha256', $source), 0, 64 - strlen(self::KEY_PREFIX));
     }

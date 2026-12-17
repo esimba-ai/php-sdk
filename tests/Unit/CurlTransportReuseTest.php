@@ -87,7 +87,7 @@ final class CurlTransportReuseTest extends TestCase
             $transport->send(new Request('POST', $this->base . '/line/create', ['Content-Type' => 'application/json'], '{"bundle_id":5}'), 5.0);
             self::fail('Expected a TransportException');
         } catch (TransportException $e) {
-            self::assertFalse($e->failedBeforeSending());
+            self::assertFalse($e->certainlyNotPerformed());
         }
 
         $seen = $this->seenByTheServer();

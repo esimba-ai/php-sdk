@@ -8,10 +8,13 @@ use Esimba\Sdk\Config;
 use Esimba\Sdk\Exception\ApiException;
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
+use Esimba\Sdk\Exception\ResponseException;
 use Esimba\Sdk\Exception\TransportException;
+use Esimba\Sdk\Exception\UnexpectedResponseException;
 use Esimba\Sdk\Esimba;
 use Esimba\Sdk\RequestOptions;
 use Esimba\Sdk\Response\ApiResponse;
+use Esimba\Sdk\Testing\NoAnswerQueuedException;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -46,7 +49,8 @@ final class RequestSender
      * @param float|null           $within seconds the whole call may take, its retries and their pauses included;
      *                                     null for no limit beyond the timeout of each try
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when the options do not fit the call; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function get(string $path, array $query = [], ?RequestOptions $options = null, ?float $within = null): ApiResponse
     {
@@ -58,7 +62,8 @@ final class RequestSender
      * @param bool                 $acceptsIdempotencyKey the route accepts an Idempotency-Key (orders, refills): the call
      *                                                    gets a key and a longer timeout
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when the options do not fit the call; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function post(string $path, array $body = [], ?RequestOptions $options = null, bool $acceptsIdempotencyKey = false): ApiResponse
     {
@@ -68,7 +73,8 @@ final class RequestSender
     /**
      * @param array<string, mixed> $body
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when the options do not fit the call; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
     public function put(string $path, array $body = [], ?RequestOptions $options = null): ApiResponse
     {
@@ -95,6 +101,14 @@ final class RequestSender
         $options ??= new RequestOptions();
         $idempotencyKey = $this->idempotencyKeyFor($options, $acceptsIdempotencyKey);
 
+        if ($acceptsIdempotencyKey && $options->timeout !== null && $options->timeout < self::CHARGING_CALL_MIN_TIMEOUT) {
+            // Refused rather than quietly raised: the caller would believe the call gives up when told to.
+            throw new InvalidArgumentException(sprintf(
+                'timeout must be %d seconds or more for a call that charges the account: one given up earlier leaves it unknown whether the order went through',
+                self::CHARGING_CALL_MIN_TIMEOUT,
+            ));
+        }
+
         // Built once: a repeat must carry the same Idempotency-Key and the same body.
         $request = $this->build($method, $path, $query, $body, $options, $idempotencyKey);
         $timeout = $options->timeout
@@ -115,42 +129,65 @@ final class RequestSender
                     $request,
                     $deadline === null ? $timeout : max(self::SHORTEST_TIMEOUT, min($timeout, $deadline - microtime(true))),
                 );
-                // Numbers too big for an integer (an ICCID has 19-20 digits) stay exact as strings.
-                // An empty body is an answer only with 204; an empty 200 is a proxy's doing, not the API's.
-                $decoded = $response->body === '' && $response->status === 204
-                    ? []
-                    : json_decode($response->body, true, 512, JSON_BIGINT_AS_STRING);
-                $refusal = $this->errorParser->toException($response, $decoded);
             } catch (TransportException $e) {
                 $failure = $e;
+            } catch (NoAnswerQueuedException $e) {
+                // A mistake in the caller's test, not a call that failed.
+                throw $e;
+            } catch (\Throwable $e) {
+                // A transport that breaks its contract, whatever it threw: still a failed call that
+                // carries its key, and what the server did is unknown.
+                $failure = TransportException::noAnswer(
+                    sprintf('%s %s failed: %s', $method, $path, QueryStrings::cutFromText($e->getMessage())),
+                    false,
+                    $e,
+                );
             }
 
-            if ($response !== null && $refusal === null && ! is_array($decoded)) {
-                $refusal = new ApiException(
+            if ($response !== null) {
+                try {
+                    // Numbers too big for an integer (an ICCID has 19-20 digits) stay exact as strings.
+                    // An empty body is an answer only with 204; an empty 200 is a proxy's doing, not the API's.
+                    $decoded = $response->body === '' && $response->status === 204
+                        ? []
+                        : json_decode($response->body, true, 512, JSON_BIGINT_AS_STRING);
+                    $refusal = $this->errorParser->toException($response, $decoded);
+                } catch (\Throwable $e) {
+                    // An answer came and reading it broke. It must not pass for a success: a refusal
+                    // may be what could not be read. The outcome is unknown and the key is kept.
+                    $failure = TransportException::noAnswer(
+                        sprintf('%s %s: the answer (HTTP %d) could not be read: %s', $method, $path, $response->status, $e->getMessage()),
+                        false,
+                        $e,
+                    );
+                }
+            }
+
+            if ($failure === null && $response !== null && $refusal === null && ! is_array($decoded)) {
+                $refusal = new UnexpectedResponseException(
                     'The API answered with something that is not a JSON object or list (HTTP ' . $response->status . ')',
-                    null,
                     $response->status,
                     $response->header('X-Request-Id'),
-                    [],
                     $response->body,
                 );
             }
 
             $this->log($method, $path, $attempt, $started, $response, $failure, $refusal);
 
-            if ($response !== null && $refusal === null && is_array($decoded)) {
+            // A success only when nothing failed on the way to it, the reading of the answer included.
+            if ($failure === null && $response !== null && $refusal === null && is_array($decoded)) {
                 return new ApiResponse($decoded, $response->status, $response->headers);
             }
 
             if (! $this->retryPolicy->shouldRetry($attempt, $repeat, $response, $failure)) {
-                throw ($failure ?? $refusal ?? new TransportException('The request failed for an unknown reason'))
+                throw ($failure ?? $refusal ?? TransportException::noAnswer('The request failed for an unknown reason'))
                     ->withIdempotencyKey($idempotencyKey);
             }
 
             $delay = $this->retryPolicy->delay($attempt, $response);
             if ($deadline !== null && microtime(true) + $delay >= $deadline) {
                 // No time left for another try within what the caller allowed.
-                throw ($failure ?? $refusal ?? new TransportException('The request failed for an unknown reason'))
+                throw ($failure ?? $refusal ?? TransportException::noAnswer('The request failed for an unknown reason'))
                     ->withIdempotencyKey($idempotencyKey);
             }
 
@@ -173,7 +210,7 @@ final class RequestSender
             return null;
         }
 
-        return $options->idempotencyKey ?? ($this->config->autoIdempotency ? self::uuid4() : null);
+        return $options->idempotencyKey ?? ($this->config->autoIdempotency ? Esimba::newIdempotencyKey() : null);
     }
 
     /**
@@ -194,8 +231,8 @@ final class RequestSender
 
         $headers = [
             'Accept'      => 'application/json',
-            'apiKey'      => $this->config->apiKey,
-            'accessToken' => $this->config->accessToken,
+            'apiKey'      => $this->config->apiKey(),
+            'accessToken' => $this->config->accessToken(),
             'User-Agent'  => $userAgent,
         ];
 
@@ -219,42 +256,37 @@ final class RequestSender
         return new Request($method, $url, $headers, $encoded);
     }
 
-    private function log(string $method, string $path, int $attempt, float $started, ?Response $response, ?TransportException $failure, ?ApiException $refusal): void
+    private function log(string $method, string $path, int $attempt, float $started, ?Response $response, ?TransportException $failure, ?ResponseException $refusal): void
     {
         if ($this->logger === null) {
             return;
         }
 
-        // Keys and bodies are never logged.
-        $context = [
-            'method'      => $method,
-            'path'        => $path,
-            'attempt'     => $attempt,
-            'duration_ms' => (int) round((microtime(true) - $started) * 1000),
-            'status'      => $response?->status,
-            'request_id'  => $refusal?->requestId() ?? $response?->header('X-Request-Id'),
-            'error_code'  => $refusal?->errorCode(),
-        ];
-
         try {
+            // Keys and bodies are never logged.
+            $context = [
+                'method'      => $method,
+                'path'        => $path,
+                'attempt'     => $attempt,
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000),
+                'status'      => $response?->status,
+                'request_id'  => $refusal?->requestId() ?? $response?->header('X-Request-Id'),
+                'error_code'  => $refusal instanceof ApiException ? $refusal->errorCode() : null,
+            ];
+
             if ($failure !== null) {
                 $this->logger->warning('API request got no answer: ' . $failure->getMessage(), $context);
+            } elseif ($refusal instanceof UnexpectedResponseException) {
+                // Not a refusal: after an order it most likely went through.
+                $this->logger->warning('API answer could not be read: ' . $refusal->getMessage(), $context);
             } elseif ($refusal !== null) {
                 $this->logger->warning('API request refused: ' . $refusal->getMessage(), $context);
             } else {
                 $this->logger->debug('API request', $context);
             }
         } catch (\Throwable) {
-            // A logger that fails must not turn a request the server has already performed into an error.
+            // Logging that fails, the gathering of what to log included, must not turn a request the
+            // server has already performed into an error.
         }
-    }
-
-    private static function uuid4(): string
-    {
-        $bytes = random_bytes(16);
-        $bytes[6] = chr((ord($bytes[6]) & 0x0F) | 0x40);
-        $bytes[8] = chr((ord($bytes[8]) & 0x3F) | 0x80);
-
-        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
     }
 }

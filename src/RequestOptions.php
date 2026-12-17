@@ -17,8 +17,9 @@ final readonly class RequestOptions
      * @param string|null $idempotencyKey  your own key (a UUID) for an order or a refill; by default the SDK makes one
      * @param string|null $clientRequestId your id of this call, up to 128 printable ASCII characters; the server writes
      *                                     it to its log next to its own request id
-     * @param float|null  $timeout         seconds for this call instead of the configured timeout; not applied by
-     *                                     Psr18Transport, whose client has its own timeout
+     * @param float|null  $timeout         seconds for this call instead of the configured timeout; 90 or more for an
+     *                                     order, a refill and addPlan(), which the server may take that long to
+     *                                     answer. Not applied by Psr18Transport, whose client has its own timeout
      * @param bool        $fresh           for catalogue calls: read from the server even when the answer is in the
      *                                     cache, and put the new answer there; other calls are never cached
      *

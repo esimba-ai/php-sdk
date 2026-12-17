@@ -17,7 +17,7 @@ final class RefundsLiveTest extends LiveTestCase
     public function testARefundOfALineThatIsNotTheAccountsIsRefused(): void
     {
         try {
-            self::esimba()->refunds()->request(['8900000000000000000'], 'SDK live test');
+            self::esimba()->refunds()->create(['8900000000000000000'], 'SDK live test');
             self::fail('Expected the refund to be refused');
         } catch (ApiException $e) {
             self::note('refund of a missing line: ' . $e::class . ', HTTP ' . $e->httpStatus() . ', code ' . ($e->errorCode() ?? 'none'));

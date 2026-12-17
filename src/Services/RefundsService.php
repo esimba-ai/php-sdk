@@ -37,9 +37,10 @@ final class RefundsService
      * @param array<array-key, mixed> $iccids ICCIDs of the lines as strings, 1 to 100, each once
      * @param string                  $reason why, in your words
      *
-     * @throws EsimbaException
+     * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws EsimbaException          when the call fails
      */
-    public function request(array $iccids, string $reason, ?RequestOptions $options = null): ApiResponse
+    public function create(array $iccids, string $reason, ?RequestOptions $options = null): ApiResponse
     {
         if ($iccids === [] || count($iccids) > self::MAX_ICCIDS) {
             throw new InvalidArgumentException('Give 1 to ' . self::MAX_ICCIDS . ' ICCIDs');

@@ -19,6 +19,10 @@ use Esimba\Sdk\Exception\WebhookVerificationException;
  *
  * Pass the body exactly as it came: the signature is made over its bytes, and a body that was
  * decoded and encoded again no longer fits it.
+ *
+ * While the webhook key is being changed, give both keys, `[$newKey, $oldKey]`: a webhook signed
+ * with either is accepted, and none is lost between the server starting to sign with the new key
+ * and your settings catching up.
  */
 final class Webhooks
 {
@@ -42,27 +46,32 @@ final class Webhooks
     }
 
     /**
-     * @param string                  $rawBody   the request body, byte for byte
-     * @param string|null             $signature the value of the X-Keepgo-Signature header; null when there is none
-     * @param string                  $secret    the webhook key of the account
-     * @param int|null                $tolerance seconds an event may be old (or ahead of your clock); null to accept
-     *                                           an event of any age. A captured webhook can be sent to you again
-     *                                           within this time, so drop the event ids you have already handled
-     * @param \DateTimeInterface|null $now       the present moment; for tests
+     * @param string              $rawBody   the request body, byte for byte
+     * @param string|null         $signature the value of the X-Keepgo-Signature header; null when there is none
+     * @param string|array<array-key, mixed> $keys the webhook key of the account, or a list of keys any of which may have
+     *                                       signed the webhook; every key a string that is not empty
+     * @param int|null            $tolerance seconds an event may be old (or ahead of your clock); null to accept
+     *                                       an event of any age. A captured webhook can be sent to you again
+     *                                       within this time, so drop the event ids you have already handled
      *
      * @throws WebhookVerificationException when the webhook must not be trusted; its reason() says why
-     * @throws InvalidArgumentException     when the secret is empty or the tolerance is not a positive number
+     * @throws InvalidArgumentException     when a key is empty or the tolerance is not a positive number
      */
     public static function verify(
         #[\SensitiveParameter] string $rawBody,
         ?string $signature,
-        #[\SensitiveParameter] string $secret,
+        #[\SensitiveParameter] string|array $keys,
         ?int $tolerance = self::DEFAULT_TOLERANCE,
-        ?\DateTimeInterface $now = null,
     ): WebhookEvent {
-        if ($secret === '') {
-            // An empty key would "verify" a signature anyone can make.
-            throw new InvalidArgumentException('The webhook secret must not be empty');
+        $keys = is_array($keys) ? $keys : [$keys];
+        if ($keys === []) {
+            throw new InvalidArgumentException('Give at least one webhook key');
+        }
+        foreach ($keys as $key) {
+            if (! is_string($key) || $key === '') {
+                // An empty key would "verify" a signature anyone can make.
+                throw new InvalidArgumentException('A webhook key must be a string that is not empty');
+            }
         }
         if ($tolerance !== null && $tolerance < 1) {
             throw new InvalidArgumentException('tolerance must be 1 second or more, or null for no limit');
@@ -72,8 +81,12 @@ final class Webhooks
         if ($signature === '') {
             throw new WebhookVerificationException('The webhook has no signature', WebhookVerificationException::NO_SIGNATURE);
         }
-        $expected = base64_encode(hash_hmac('sha256', $rawBody, $secret, true));
-        if (! hash_equals($expected, $signature)) {
+        $fits = false;
+        foreach ($keys as $key) {
+            // Every key is tried, also after one has fitted: how long the check takes does not tell which.
+            $fits = hash_equals(base64_encode(hash_hmac('sha256', $rawBody, $key, true)), $signature) || $fits;
+        }
+        if (! $fits) {
             throw new WebhookVerificationException('The webhook signature does not fit its body', WebhookVerificationException::SIGNATURE_MISMATCH);
         }
 
@@ -85,7 +98,7 @@ final class Webhooks
 
         $timestamp = self::timestamp($body);
         if ($tolerance !== null) {
-            $age = ($now ?? new \DateTimeImmutable())->getTimestamp() - $timestamp->getTimestamp();
+            $age = time() - $timestamp->getTimestamp();
             if ($age > $tolerance) {
                 throw new WebhookVerificationException(
                     sprintf('The webhook event is %d seconds old, more than the %d allowed', $age, $tolerance),
