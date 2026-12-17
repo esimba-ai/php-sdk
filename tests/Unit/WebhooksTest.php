@@ -1,0 +1,330 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Esimba\Sdk\Tests\Unit;
+
+use Esimba\Sdk\Exception\InvalidArgumentException;
+use Esimba\Sdk\Exception\EsimbaException;
+use Esimba\Sdk\Exception\WebhookVerificationException;
+use Esimba\Sdk\Webhook\EventType;
+use Esimba\Sdk\Webhook\Webhooks;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class WebhooksTest extends TestCase
+{
+    private const string SECRET = 'whk_5f0c2b0e1d1c4f6e9a57';
+
+    private const string NOW = '2026-11-19T10:00:00.000000Z';
+
+    private static function now(): \DateTimeImmutable
+    {
+        return new \DateTimeImmutable(self::NOW);
+    }
+
+    /** The signature made the way the server makes it. */
+    private static function sign(string $body, string $secret = self::SECRET): string
+    {
+        return base64_encode(hash_hmac('sha256', $body, $secret, true));
+    }
+
+    /**
+     * A body the way the server builds it: id, event, timestamp, data, with Unicode and slashes left as they are.
+     *
+     * @param array<string, mixed> $data
+     */
+    private static function wrapped(string $event, array $data, string $timestamp = self::NOW, ?string $id = '9b2f0c2e-6f0d-4c4e-9a57-0d2f5a3f8b11'): string
+    {
+        $body = ($id === null ? [] : ['id' => $id]) + ['event' => $event, 'timestamp' => $timestamp, 'data' => $data];
+
+        return json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+
+    public function testASignedEventIsReadIntoItsParts(): void
+    {
+        $body = self::wrapped(EventType::SIMCARD_USAGE_LOW_DATA, ['iccid' => '89852000000000000002', 'remaining_usage_kb' => 51200, 'notes' => 'Μασσαλία / ξενοδοχείο']);
+
+        $event = Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now());
+
+        self::assertSame('9b2f0c2e-6f0d-4c4e-9a57-0d2f5a3f8b11', $event->id);
+        self::assertSame(EventType::SIMCARD_USAGE_LOW_DATA, $event->type);
+        self::assertSame('2026-11-19 10:00:00', $event->timestamp->format('Y-m-d H:i:s'));
+        self::assertSame('89852000000000000002', $event->data['iccid']);
+        self::assertSame('Μασσαλία / ξενοδοχείο', $event->data['notes']);
+        self::assertSame(json_decode($body, true), $event->toArray());
+    }
+
+    public function testTheHeaderNameIsTheOneTheServerSends(): void
+    {
+        self::assertSame('X-Keepgo-Signature', Webhooks::SIGNATURE_HEADER);
+        self::assertSame(3600, Webhooks::DEFAULT_TOLERANCE);
+    }
+
+    public function testSpacesAroundTheHeaderValueDoNotMatter(): void
+    {
+        $body = self::wrapped(EventType::BUNDLE_ADDED, ['bundle' => ['id' => 42]]);
+
+        $event = Webhooks::verify($body, '  ' . self::sign($body) . "\r\n", self::SECRET, now: self::now());
+
+        self::assertSame(EventType::BUNDLE_ADDED, $event->type);
+    }
+
+    /**
+     * @return iterable<string, array{string, string|null, string, string}>
+     */
+    public static function untrusted(): iterable
+    {
+        $body = self::wrapped(EventType::SIMCARD_STATUS_CHANGED, ['iccid' => '1', 'status' => 'Activated']);
+        $signature = self::sign($body);
+
+        yield 'no signature header' => [$body, null, 'no signature', WebhookVerificationException::NO_SIGNATURE];
+        yield 'empty signature' => [$body, '   ', 'no signature', WebhookVerificationException::NO_SIGNATURE];
+        yield 'signature of another key' => [$body, self::sign($body, 'another-key'), 'does not fit', WebhookVerificationException::SIGNATURE_MISMATCH];
+        yield 'body changed after signing' => [str_replace('Activated', 'Deactivated', $body), $signature, 'does not fit', WebhookVerificationException::SIGNATURE_MISMATCH];
+        yield 'body encoded again' => [(string) json_encode(json_decode($body, true), JSON_PRETTY_PRINT), $signature, 'does not fit', WebhookVerificationException::SIGNATURE_MISMATCH];
+        yield 'signature in hex instead of base64' => [$body, hash_hmac('sha256', $body, self::SECRET), 'does not fit', WebhookVerificationException::SIGNATURE_MISMATCH];
+        yield 'signature cut short' => [$body, substr($signature, 0, 20), 'does not fit', WebhookVerificationException::SIGNATURE_MISMATCH];
+        yield 'signed, but not JSON' => ['not json', self::sign('not json'), 'not a JSON object', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but a list' => ['[1,2]', self::sign('[1,2]'), 'not a JSON object', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but without a timestamp' => ['{"event":"bundle.added","data":{}}', self::sign('{"event":"bundle.added","data":{}}'), 'no timestamp', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but the timestamp is not a time' => ['{"event":"bundle.added","timestamp":"soon"}', self::sign('{"event":"bundle.added","timestamp":"soon"}'), 'cannot be read', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but no event is named' => ['{"timestamp":"' . self::NOW . '","data":{}}', self::sign('{"timestamp":"' . self::NOW . '","data":{}}'), 'which event', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but an empty object' => ['{}', self::sign('{}'), 'not a JSON object', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, but the timestamp is a number' => ['{"event":"bundle.added","timestamp":1794650400}', self::sign('{"event":"bundle.added","timestamp":1794650400}'), 'no timestamp', WebhookVerificationException::UNREADABLE_BODY];
+        yield 'signed, an event of the payment provider without its type' => [
+            '{"object":"event","timestamp":"' . self::NOW . '"}', self::sign('{"object":"event","timestamp":"' . self::NOW . '"}'), 'which event', WebhookVerificationException::UNREADABLE_BODY,
+        ];
+    }
+
+    #[DataProvider('untrusted')]
+    public function testAWebhookThatMustNotBeTrustedIsRefused(string $body, ?string $signature, string $because, string $reason): void
+    {
+        try {
+            Webhooks::verify($body, $signature, self::SECRET, now: self::now());
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringContainsString($because, $e->getMessage());
+            self::assertSame($reason, $e->reason());
+            // Only a missing or a wrong signature says the request is not the server's.
+            self::assertSame(! in_array($reason, [WebhookVerificationException::NO_SIGNATURE, WebhookVerificationException::SIGNATURE_MISMATCH], true), $e->cameFromTheServer());
+            self::assertInstanceOf(EsimbaException::class, $e);
+            self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+        }
+    }
+
+    public function testAnEventOlderThanAllowedIsRefusedAndARetriedDeliveryIsNot(): void
+    {
+        // A delivery tried again a quarter of an hour later carries the body of the first try, its time included.
+        $retried = self::wrapped(EventType::BUNDLE_REMOVED, [], '2026-11-19T09:44:30.000000Z');
+        self::assertSame(EventType::BUNDLE_REMOVED, Webhooks::verify($retried, self::sign($retried), self::SECRET, now: self::now())->type);
+
+        $atTheLimit = self::wrapped(EventType::BUNDLE_REMOVED, [], '2026-11-19T09:00:00.000000Z');
+        Webhooks::verify($atTheLimit, self::sign($atTheLimit), self::SECRET, now: self::now());
+
+        $old = self::wrapped(EventType::BUNDLE_REMOVED, [], '2026-11-19T08:59:59.000000Z');
+        try {
+            Webhooks::verify($old, self::sign($old), self::SECRET, now: self::now());
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringContainsString('3601 seconds old', $e->getMessage());
+            self::assertSame(WebhookVerificationException::TOO_OLD, $e->reason());
+            self::assertTrue($e->cameFromTheServer());
+        }
+    }
+
+    public function testTheLimitOfAgeCanBeChangedOrSwitchedOff(): void
+    {
+        $body = self::wrapped(EventType::BUNDLE_ADDED, [], '2026-11-19T09:50:00.000000Z');
+        $signature = self::sign($body);
+
+        Webhooks::verify($body, $signature, self::SECRET, 600, self::now());
+
+        try {
+            Webhooks::verify($body, $signature, self::SECRET, 300, self::now());
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringContainsString('more than the 300 allowed', $e->getMessage());
+        }
+
+        $ancient = self::wrapped(EventType::BUNDLE_ADDED, [], '2020-01-01T00:00:00.000000Z');
+        self::assertSame('2020', Webhooks::verify($ancient, self::sign($ancient), self::SECRET, null, self::now())->timestamp->format('Y'));
+    }
+
+    public function testAnEventDatedFarAheadIsRefusedAndASmallClockDifferenceIsNot(): void
+    {
+        $slightlyAhead = self::wrapped(EventType::BUNDLE_ADDED, [], '2026-11-19T10:00:20.000000Z');
+        Webhooks::verify($slightlyAhead, self::sign($slightlyAhead), self::SECRET, 300, self::now());
+
+        $farAhead = self::wrapped(EventType::BUNDLE_ADDED, [], '2026-11-19T12:00:00.000000Z');
+        try {
+            Webhooks::verify($farAhead, self::sign($farAhead), self::SECRET, 300, self::now());
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringContainsString('ahead', $e->getMessage());
+            self::assertSame(WebhookVerificationException::DATED_AHEAD, $e->reason());
+        }
+    }
+
+    public function testThePaymentEventComesWithoutTheWrapper(): void
+    {
+        // The payment provider's own event passed on as is, with the server's timestamp added.
+        $body = (string) json_encode([
+            'id'        => 'evt_3RYMObfjeuFDa8hPbgP8tH3v',
+            'object'    => 'event',
+            'type'      => 'payment_intent.succeeded',
+            'data'      => ['object' => ['id' => 'pi_3RYMObDa8hbgPf3kf7d827sF', 'amount' => 201]],
+            'timestamp' => self::NOW,
+        ]);
+
+        $event = Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now());
+
+        self::assertSame(EventType::STRIPE_PAYMENT_INTENT_SUCCEEDED, $event->type);
+        self::assertSame('evt_3RYMObfjeuFDa8hPbgP8tH3v', $event->id);
+        self::assertIsArray($event->data['object']);
+        self::assertSame(201, $event->data['object']['amount']);
+        self::assertSame('payment_intent.succeeded', $event->toArray()['type']);
+    }
+
+    public function testBothSpellingsOfThePaymentEventAreOneType(): void
+    {
+        foreach (['stripe.paymentIntend.succeeded', 'stripe.paymentIntent.succeeded'] as $spelling) {
+            $body = self::wrapped($spelling, ['id' => 'pi_1']);
+
+            self::assertSame(EventType::STRIPE_PAYMENT_INTENT_SUCCEEDED, Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now())->type);
+        }
+    }
+
+    public function testAKindOfEventTheSdkDoesNotKnowComesAsItIsNamed(): void
+    {
+        $body = self::wrapped('simcard.roaming.started', ['iccid' => '1'], id: null);
+
+        $event = Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now());
+
+        self::assertSame('simcard.roaming.started', $event->type);
+        self::assertNotContains('simcard.roaming.started', EventType::all());
+        self::assertNull($event->id);
+    }
+
+    public function testTheNamesOfTheKindsAreTheOnesTheServerUsedWhenThisWasWritten(): void
+    {
+        self::assertSame(
+            [
+                'simcard.usage.changed', 'simcard.usage.low_data', 'simcard.status.changed', 'bundle.added', 'bundle.removed',
+                'stripe.paymentIntend.succeeded',
+                'partner_payment.paid', 'partner_payment.failed', 'partner_payment.expired', 'partner_payment.refunded',
+                'partner_payment.partially_refunded', 'partner_payment.disputed',
+            ],
+            EventType::all(),
+        );
+    }
+
+    public function testANumberTooBigForAnIntegerStaysExact(): void
+    {
+        $body = '{"id":"e1","event":"simcard.usage.changed","timestamp":"' . self::NOW . '","data":{"iccid":89852000000000000002}}';
+
+        self::assertSame('89852000000000000002', Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now())->data['iccid']);
+    }
+
+    public function testAnEmptySecretOrAWrongToleranceIsTheCallersMistake(): void
+    {
+        $body = self::wrapped(EventType::BUNDLE_ADDED, []);
+
+        foreach ([
+            static fn (): mixed => Webhooks::verify($body, self::sign($body, ''), ''),
+            static fn (): mixed => Webhooks::verify($body, self::sign($body), self::SECRET, 0),
+            static fn (): mixed => Webhooks::verify($body, self::sign($body), self::SECRET, -5),
+        ] as $call) {
+            try {
+                $call();
+                self::fail('Expected an InvalidArgumentException');
+            } catch (InvalidArgumentException $e) {
+                self::assertStringNotContainsString(self::SECRET, $e->getMessage());
+            }
+        }
+    }
+
+    public function testTheSecretStaysOutOfTheStackTrace(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            Webhooks::verify('{}', 'wrong', self::SECRET);
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringNotContainsString(self::SECRET, var_export(array_map(
+                static fn (array $frame): array => array_map(static fn (mixed $a): mixed => is_object($a) ? $a::class : $a, $frame['args'] ?? []),
+                $e->getTrace(),
+            ), true));
+        } finally {
+            if ($previous !== false) {
+                ini_set('zend.exception_ignore_args', $previous);
+            }
+        }
+    }
+
+    public function testASignatureMadeByTheServersOwnSignerIsAccepted(): void
+    {
+        // Not made by this test's sign(): the value comes from the server's signer run on this body and
+        // key, so a mistake shared by the SDK and the test's helper would show here.
+        $body = '{"id":"9b2f0c2e-6f0d-4c4e-9a57-0d2f5a3f8b11","event":"bundle.added","timestamp":"2026-11-19T10:00:00.000000Z","data":{"id":42}}';
+
+        $event = Webhooks::verify($body, 'tEA34TdfcI4vOzbDuhUIHb3os7n7J1UFg/kYZDZJ9Uc=', 'whk_5f0c2b0e1d1c4f6e9a57', now: self::now());
+
+        self::assertSame(EventType::BUNDLE_ADDED, $event->type);
+        self::assertSame(['id' => 42], $event->data);
+    }
+
+    public function testAnotherEventOfThePaymentProviderIsNotTakenForAPaymentThatWentThrough(): void
+    {
+        $body = (string) json_encode(['id' => 'evt_1', 'object' => 'event', 'type' => 'payment_intent.payment_failed', 'data' => ['object' => ['id' => 'pi_1']], 'timestamp' => self::NOW]);
+
+        $event = Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now());
+
+        self::assertNotSame(EventType::STRIPE_PAYMENT_INTENT_SUCCEEDED, $event->type);
+        self::assertSame('stripe.payment_intent.payment_failed', $event->type);
+    }
+
+    public function testATimeWrittenWithoutAZoneIsReadAsUtcWhateverTheZoneOfThisMachine(): void
+    {
+        $zone = date_default_timezone_get();
+        date_default_timezone_set('Asia/Bangkok');
+        try {
+            $body = self::wrapped(EventType::BUNDLE_ADDED, [], '2026-11-19 09:59:00');
+
+            $event = Webhooks::verify($body, self::sign($body), self::SECRET, 300, self::now());
+
+            self::assertSame('2026-11-19T09:59:00+00:00', $event->timestamp->format('c'));
+        } finally {
+            date_default_timezone_set($zone);
+        }
+    }
+
+    public function testFieldsOfAnUnexpectedShapeDoNotBreakTheEvent(): void
+    {
+        $body = '{"id":17,"event":"bundle.added","timestamp":"' . self::NOW . '","data":"none"}';
+
+        $event = Webhooks::verify($body, self::sign($body), self::SECRET, now: self::now());
+
+        self::assertNull($event->id);
+        self::assertSame([], $event->data);
+        self::assertSame('none', $event->toArray()['data']);
+    }
+
+    public function testTheBodyStaysOutOfTheStackTrace(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            Webhooks::verify('{"data":{"user_email":"someone@example.com"}}', 'wrong', self::SECRET);
+            self::fail('Expected a WebhookVerificationException');
+        } catch (WebhookVerificationException $e) {
+            self::assertStringNotContainsString('someone@example.com', var_export(array_map(
+                static fn (array $frame): array => array_map(static fn (mixed $a): mixed => is_object($a) ? $a::class : $a, $frame['args'] ?? []),
+                $e->getTrace(),
+            ), true));
+        } finally {
+            if ($previous !== false) {
+                ini_set('zend.exception_ignore_args', $previous);
+            }
+        }
+    }
+}
