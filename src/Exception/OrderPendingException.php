@@ -9,9 +9,11 @@ use Esimba\Sdk\Response\ApiResponse;
 /**
  * An asynchronous order was not finished within the time given to waitUntilCompleted().
  *
- * It says nothing about the order itself: the server has no "failed" status, an order that will
- * never finish looks the same as one that needs another minute. Ask again later with
- * orders()->status($e->orderRequestId()); if it stays pending, quote that id to support.
+ * It does not say that the order failed: an order the server has given up is an
+ * OrderFailedException. Most orders are done within minutes, a few take hours, so ask again
+ * later with orders()->status($e->orderRequestId()). The server itself gives up an order that
+ * never started or that has waited for the operator too long; the API documentation names the
+ * limits.
  *
  * When the last question of the wait got no answer (a timeout, no connection), that failure is in
  * getPrevious(): the last answer known was "processing", and the network may be what failed.

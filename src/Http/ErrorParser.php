@@ -121,7 +121,7 @@ final class ErrorParser
         $code = $infoCode ?? (is_string($body['code'] ?? null) && $body['code'] !== '' ? $body['code'] : null);
 
         // A code this SDK does not know keeps the base class, so that a later SDK version naming it
-        // does not change what a 4xx is caught as. A 5xx is a server failure whatever its code.
+        // does not change what a 4xx is caught as. A 5xx with such a code is a server failure.
         $class = $code !== null
             ? (self::CLASS_BY_CODE[$code] ?? ($response->status >= 500 ? ServerException::class : ApiException::class))
             : self::classByStatus($response->status);

@@ -2,6 +2,7 @@
     "name": "esimba/php-sdk",
     "description": "PHP SDK for the esimba.ai partner API v2",
     "type": "library",
+    "license": "MIT",
     "keywords": ["esimba", "esim", "sdk", "api"],
     "require": {
         "php": ">=8.3",

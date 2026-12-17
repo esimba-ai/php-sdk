@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace Esimba\Sdk\Exception;
 
 /**
- * A call to the API failed: no answer, a refusal, an order still being processed. A wrong argument
- * or config is not one of these: it is a mistake in the calling code, thrown before anything is
- * sent, and has classes of its own (InvalidArgumentException, ConfigException).
+ * A call to the API failed: no answer, a refusal, an order still being processed or given up by
+ * the server. A wrong argument or config is not one of these: it is a mistake in the calling
+ * code, thrown before anything is sent, and has classes of its own (InvalidArgumentException,
+ * ConfigException).
  */
 class EsimbaException extends \RuntimeException implements EsimbaThrowable
 {

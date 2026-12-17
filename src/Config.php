@@ -34,7 +34,17 @@ final class Config implements \JsonSerializable
     private readonly object $keysHandle;
 
     /**
+     * Characters that take no room on the screen and come along when text is copied: a no-break
+     * space, the byte order mark, zero-width spaces and joiners, the word joiner.
+     */
+    private const string CANNOT_BE_SEEN = '/\xC2\xA0|\xEF\xBB\xBF|\xE2\x80[\x8B-\x8D]|\xE2\x81\xA0/';
+
+    /**
      * @param string      $baseUrl         API root including the version, e.g. https://myaccount.esimba.ai/api/v2
+     * @param string      $apiKey          the API key of the account, printable ASCII; spaces and line breaks
+     *                                     around it are dropped
+     * @param string      $accessToken     the access token of the account, printable ASCII; spaces and line
+     *                                     breaks around it are dropped
      * @param float       $timeout         seconds one request may take
      * @param int         $retries         how many times a failed request is repeated (0 turns retries off)
      * @param string|null $userAgent       your application's name, put in front of the SDK's own User-Agent
@@ -58,6 +68,15 @@ final class Config implements \JsonSerializable
         public readonly int $cacheTtl = 3600,
     ) {
         $baseUrl = rtrim(trim($baseUrl), '/');
+        // An address copied from a page or read from a file may carry a character that cannot be
+        // seen. With it every request would go to an address that is not there, with nothing to
+        // show why. Only these characters are refused: a host may be written in letters of its own.
+        // Looked for before the address is taken apart: with such a character in front of
+        // "https" the address would otherwise be called "not an absolute URL", which it is not
+        // as far as the eye can tell.
+        if (preg_match(self::CANNOT_BE_SEEN, $baseUrl) === 1) {
+            throw new ConfigException('base_url has a character that cannot be seen, such as a no-break space or the mark some editors put at the start of a file: type the address again');
+        }
         $parts = parse_url($baseUrl);
         if (
             $parts === false
@@ -74,11 +93,24 @@ final class Config implements \JsonSerializable
         if (strtolower($parts['scheme']) === 'http' && ! $allowInsecureHttp && ! self::isLocalHost($parts['host'])) {
             throw new ConfigException('base_url must use https: the keys travel in request headers (http is accepted for a local host, or with allow_insecure_http)');
         }
-        if (trim($apiKey) === '' || trim($accessToken) === '') {
-            throw new ConfigException('api_key and access_token must not be empty');
+        // Spaces and line breaks around a key are what a key read from a file or copied into a
+        // setting comes with, never a part of it: a header could not carry them anyway.
+        $apiKey = trim($apiKey, " \t\r\n");
+        $accessToken = trim($accessToken, " \t\r\n");
+        foreach (['api_key' => $apiKey, 'access_token' => $accessToken] as $name => $key) {
+            if ($key === '') {
+                throw new ConfigException($name . ' must not be empty');
+            }
         }
-        if (preg_match('/[\x00-\x1F\x7F]/', $apiKey . $accessToken) === 1) {
-            throw new ConfigException('api_key and access_token must not contain line breaks or other control characters');
+        // A key the server makes is plain letters, digits and signs. Anything else is a mistake in
+        // the settings: a line break inside, or a character that cannot be seen, such as the mark
+        // some editors put at the start of a file or a no-break space copied from a page. Told
+        // here, by the name of the setting, it is not a refusal of the keys by the server with
+        // nothing to go by.
+        foreach (['api_key' => $apiKey, 'access_token' => $accessToken] as $name => $key) {
+            if (preg_match('/[^\x20-\x7E]/', $key) === 1) {
+                throw new ConfigException($name . ' must consist of printable ASCII characters: look for a line break inside, or for a character that cannot be seen and came with the key from a file or a page');
+            }
         }
         if ($userAgent !== null && preg_match('/\A[\x20-\x7E]*\z/', $userAgent) !== 1) {
             throw new ConfigException('user_agent must consist of printable ASCII characters');

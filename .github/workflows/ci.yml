@@ -22,6 +22,7 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: curl, json
           coverage: none
+      - run: composer validate --strict
       - run: composer install --no-interaction --no-progress --prefer-dist
       - run: composer stan
       - run: composer test

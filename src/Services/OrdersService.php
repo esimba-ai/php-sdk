@@ -6,6 +6,7 @@ namespace Esimba\Sdk\Services;
 
 use Esimba\Sdk\Exception\InvalidArgumentException;
 use Esimba\Sdk\Exception\EsimbaException;
+use Esimba\Sdk\Exception\OrderFailedException;
 use Esimba\Sdk\Exception\OrderPendingException;
 use Esimba\Sdk\Exception\TransportException;
 use Esimba\Sdk\Http\RequestSender;
@@ -43,6 +44,8 @@ use Esimba\Sdk\Response\ApiResponse;
 final class OrdersService
 {
     private const string STATUS_COMPLETED = 'completed';
+
+    private const string STATUS_FAILED = 'failed';
 
     /**
      * @internal use Esimba::orders()
@@ -91,8 +94,11 @@ final class OrdersService
     /**
      * Where an asynchronous order stands. `GET /request/{requestId}`
      *
-     * `['status']` is "processing" or "completed"; when completed, the lines are in
-     * `['result']['sim_cards']`.
+     * `['status']` is "processing", "completed" or "failed". When completed, the lines are in
+     * `['result']['sim_cards']`. When failed, `['result']` holds the error (`ack`, `reason`, `code`):
+     * the order was charged and is not refunded by itself, so it is not placed again from code but
+     * taken to support with its id. This method gives a failed order as an answer, not as an
+     * exception: waitUntilCompleted() is the one that throws.
      *
      * @throws InvalidArgumentException when an argument is wrong; nothing is sent
      * @throws EsimbaException          when the call fails
@@ -111,6 +117,8 @@ final class OrdersService
      * @param float $interval seconds between the questions, 1 or more; each is one request against the per-minute limit
      *
      * @throws InvalidArgumentException when an argument is wrong; nothing is sent
+     * @throws OrderFailedException  when the server has given the order up (the status "failed"): at once,
+     *                                 without waiting out the time. The order was charged; see the exception
      * @throws OrderPendingException when the order is still being processed after $timeout seconds. Also when the
      *                                 last question got no answer and there was no time left for another: the
      *                                 last answer known is "processing", and what happened to that question (a
@@ -155,6 +163,11 @@ final class OrdersService
             }
             if ($response['status'] === self::STATUS_COMPLETED) {
                 return $response;
+            }
+            if ($response['status'] === self::STATUS_FAILED) {
+                // The server has given the order up and says to stop asking: more questions would
+                // only end as "still pending", which is not what happened.
+                throw new OrderFailedException($orderRequestId, $response);
             }
             $last = $response;
 

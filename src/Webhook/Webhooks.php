@@ -49,13 +49,14 @@ final class Webhooks
      * @param string              $rawBody   the request body, byte for byte
      * @param string|null         $signature the value of the X-Keepgo-Signature header; null when there is none
      * @param string|array<array-key, mixed> $keys the webhook key of the account, or a list of keys any of which may have
-     *                                       signed the webhook; every key a string that is not empty
+     *                                       signed the webhook; every key a string of printable ASCII that is
+     *                                       not empty or blank. Spaces and line breaks around a key are dropped
      * @param int|null            $tolerance seconds an event may be old (or ahead of your clock); null to accept
      *                                       an event of any age. A captured webhook can be sent to you again
      *                                       within this time, so drop the event ids you have already handled
      *
      * @throws WebhookVerificationException when the webhook must not be trusted; its reason() says why
-     * @throws InvalidArgumentException     when a key is empty or the tolerance is not a positive number
+     * @throws InvalidArgumentException     when a key is empty, blank or not printable ASCII, or the tolerance is not a positive number
      */
     public static function verify(
         #[\SensitiveParameter] string $rawBody,
@@ -63,16 +64,7 @@ final class Webhooks
         #[\SensitiveParameter] string|array $keys,
         ?int $tolerance = self::DEFAULT_TOLERANCE,
     ): WebhookEvent {
-        $keys = is_array($keys) ? $keys : [$keys];
-        if ($keys === []) {
-            throw new InvalidArgumentException('Give at least one webhook key');
-        }
-        foreach ($keys as $key) {
-            if (! is_string($key) || $key === '') {
-                // An empty key would "verify" a signature anyone can make.
-                throw new InvalidArgumentException('A webhook key must be a string that is not empty');
-            }
-        }
+        $keys = self::keys($keys);
         if ($tolerance !== null && $tolerance < 1) {
             throw new InvalidArgumentException('tolerance must be 1 second or more, or null for no limit');
         }
@@ -123,6 +115,47 @@ final class Webhooks
             is_array($data) ? $data : [],
             $body,
         );
+    }
+
+    /**
+     * The keys to try, each without the spaces and line breaks around it.
+     *
+     * @param string|array<array-key, mixed> $keys
+     *
+     * @return non-empty-list<non-empty-string>
+     *
+     * @throws InvalidArgumentException when there is no key, or one of them is empty, blank or not printable ASCII
+     */
+    private static function keys(#[\SensitiveParameter] string|array $keys): array
+    {
+        $keys = is_array($keys) ? $keys : [$keys];
+        if ($keys === []) {
+            throw new InvalidArgumentException('Give at least one webhook key');
+        }
+
+        $checked = [];
+        $position = 0;
+        foreach ($keys as $key) {
+            // Which key of several is wrong is no secret, and saves looking through all of them.
+            $which = count($keys) === 1 ? 'The webhook key' : sprintf('Webhook key %d of %d', ++$position, count($keys));
+            // The server's key is letters and digits only. A space or a line break around it is what a
+            // key read from a file or copied into a setting comes with, never a part of the key: left
+            // in, it would make every webhook of the server's own look like someone else's.
+            $key = is_string($key) ? trim($key, " \t\r\n") : '';
+            if ($key === '') {
+                // An empty key would "verify" a signature anyone can make: what a setting that was
+                // never filled in often turns out to be.
+                throw new InvalidArgumentException($which . ' must be a string that is not empty or blank');
+            }
+            if (preg_match('/[^\x20-\x7E]/', $key) === 1) {
+                // A character that cannot be seen, come with the key from a file or a page: with it
+                // no signature would ever fit, and that would look like someone else calling.
+                throw new InvalidArgumentException($which . ' must consist of printable ASCII characters: look for a line break inside, or for a character that cannot be seen and came with the key from a file or a page');
+            }
+            $checked[] = $key;
+        }
+
+        return $checked;
     }
 
     /**

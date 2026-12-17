@@ -30,8 +30,12 @@ final class ErrorParserTest extends TestCase
 
     public function testEveryKnownCodeHasAClass(): void
     {
-        self::assertSame([], array_values(array_diff(ErrorCode::all(), array_keys(ErrorParser::CLASS_BY_CODE))), 'Codes without an exception class');
-        self::assertSame([], array_values(array_diff(array_keys(ErrorParser::CLASS_BY_CODE), ErrorCode::all())), 'Classes for codes that do not exist');
+        // order_failed is no refusal of a request: it comes inside the result of an answer with HTTP 200,
+        // and OrdersService::waitUntilCompleted() is what turns it into an OrderFailedException.
+        $refusals = array_values(array_diff(ErrorCode::all(), [ErrorCode::ORDER_FAILED]));
+
+        self::assertSame([], array_values(array_diff($refusals, array_keys(ErrorParser::CLASS_BY_CODE))), 'Codes without an exception class');
+        self::assertSame([], array_values(array_diff(array_keys(ErrorParser::CLASS_BY_CODE), $refusals)), 'Classes for codes that do not exist');
     }
 
     public function testSuccessIsNotARefusal(): void
