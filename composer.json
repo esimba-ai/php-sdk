@@ -4,6 +4,13 @@
     "type": "library",
     "license": "MIT",
     "keywords": ["esimba", "esim", "sdk", "api"],
+    "homepage": "https://github.com/esimba-ai/php-sdk",
+    "support": {
+        "issues": "https://github.com/esimba-ai/php-sdk/issues",
+        "source": "https://github.com/esimba-ai/php-sdk",
+        "docs": "https://docs.esimba.ai/",
+        "security": "https://github.com/esimba-ai/php-sdk/security/policy"
+    },
     "require": {
         "php": ">=8.3",
         "ext-curl": "*",
