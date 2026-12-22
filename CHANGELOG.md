@@ -4,7 +4,7 @@ All notable changes to the SDK are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the rules in the
 [README](README.md#versioning): an update within 1.x does not break your code.
 
-## 1.0.0 (not released yet)
+## 1.0.0 - 2026-12-22
 
 The first release. It covers the Partner API v2 as described in the API documentation.
 
